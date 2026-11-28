@@ -1672,8 +1672,7 @@ fi"#
             return Err(PackliftError::Message("Choose a Windows installer.".into()));
         }
         let _operation = operation(&self.data)?;
-        self.runner
-            .write("Preparing the shared Windows runtime environment");
+        self.runner.write("Preparing a private Windows prefix");
         let identifier = short_hash(&format!("{}:{}", package.kind, package.digest))?;
         if self
             .registry
@@ -1686,13 +1685,14 @@ fi"#
             ));
         }
         let runtime = self.windows_runtime(runtime, machine)?;
-        let wine = Wine::new(
+        let mut wine = Wine::new(
             self.runner.clone(),
             runtime,
             &self.data,
             &self.applications,
             machine,
         );
+        wine.prefix = setup_prefix(&self.data, &identifier);
         wine.prepare()?;
         let cwd = package.path.parent().unwrap_or(Path::new("/"));
         let roots = windows_search_roots(&wine.prefix, &crate::system::home_dir(), cwd);
@@ -1750,13 +1750,17 @@ fi"#
         }
         let machine = self.machine()?;
         let runtime = self.windows_runtime(runtime, &machine)?;
-        let wine = Wine::new(
+        let mut wine = Wine::new(
             self.runner.clone(),
             runtime,
             &self.data,
             &self.applications,
             &machine,
         );
+        let prefix = setup_prefix(&self.data, &identifier);
+        if prefix.is_dir() {
+            wine.prefix = prefix;
+        }
         self.register_windows_target(package, &wine, &identifier, target)
     }
 
@@ -1786,7 +1790,7 @@ fi"#
             .file_stem()
             .and_then(|name| name.to_str())
             .unwrap_or("Windows program");
-        let prefix = windows_prefix_drive(&self.data, &wine.runtime);
+        let prefix = prefix_drive(&wine.prefix, &wine.runtime);
         let windows_directory = prefix
             .canonicalize()
             .ok()
@@ -1817,7 +1821,7 @@ fi"#
         fs::create_dir_all(&metadata_directory)?;
         let mut app = json!({"id":identifier,"name":name,"version":"","architecture":architecture,
             "method":"wine","source":package.path,"digest":package.digest,"directory":metadata_directory,
-            "installer":package.path,"runtime":wine.runtime,"windows_directory":windows_directory,"exports":[{"desktop":export,"name":name,
+            "installer":package.path,"runtime":wine.runtime,"private_setup_prefix":wine.prefix == setup_prefix(&self.data, identifier),"windows_directory":windows_directory,"exports":[{"desktop":export,"name":name,
             "icon":icon,"argv":argv,"terminal":false,"wine_args":[target.to_string_lossy()]}]});
         self.sync_app_menu_entry(&mut app)?;
         self.registry.save(&app)?;
@@ -2181,6 +2185,22 @@ fi"#
         versions.into_iter().collect()
     }
 
+    pub fn recover_appimage_updates(&self) -> Result<()> {
+        let _operation = operation(&self.data)?;
+        for record in self.registry.apps()? {
+            if record["method"] != "local" {
+                continue;
+            }
+            if let Some(image) = record["id"].as_str().and_then(|id| self.appimage_path(id)) {
+                if let Err(error) = recover_appimage_stage(&image) {
+                    self.runner
+                        .write(&format!("Could not recover {}: {error}", image.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn appimage_path(&self, id: &str) -> Option<PathBuf> {
         managed_appimage_path(&self.data, id).filter(|path| path.is_file())
     }
@@ -2202,31 +2222,12 @@ fi"#
         Ok(record)
     }
 
-    pub fn set_program_runtime(
-        &self,
-        id: &str,
-        runtime: &str,
-        proton_path: Option<&Path>,
-    ) -> Result<Value> {
-        self.update_windows_program(id, runtime, proton_path, None)
-    }
-
     pub fn set_windows_launch_options(
         &self,
         id: &str,
         runtime: &str,
         proton_path: Option<&Path>,
         options: WindowsLaunchOptions,
-    ) -> Result<Value> {
-        self.update_windows_program(id, runtime, proton_path, Some(options))
-    }
-
-    fn update_windows_program(
-        &self,
-        id: &str,
-        runtime: &str,
-        proton_path: Option<&Path>,
-        options: Option<WindowsLaunchOptions>,
     ) -> Result<Value> {
         if !host_access_available() {
             return Err(PackliftError::HostAccessRequired);
@@ -2266,20 +2267,6 @@ fi"#
             .ok_or_else(|| {
                 PackliftError::Message("This shortcut has no Windows executable.".into())
             })?;
-        let options = options.unwrap_or_else(|| WindowsLaunchOptions {
-            working_directory: record["launch_directory"].as_str().map(PathBuf::from),
-            arguments: record["launch_arguments"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-            environment: String::new(),
-            game_id: record["game_id"].as_str().unwrap_or_default().into(),
-            isolated_prefix: record["isolated_prefix"] == true,
-            disable_dxvk: false,
-            disable_vkd3d: false,
-            disable_esync: false,
-            disable_fsync: false,
-        });
         if let Some(directory) = &options.working_directory {
             let directory_text = directory.to_string_lossy();
             if !directory.is_absolute()
@@ -2355,7 +2342,15 @@ fi"#
         wine.proton_path = proton_path.map(Path::to_owned);
         wine.game_id = game_id.clone();
         let isolated = record["game_shortcut"] == true && options.isolated_prefix;
-        if isolated {
+        if record["private_setup_prefix"] == true {
+            if (record["runtime"] == "proton") != wine.umu {
+                return Err(PackliftError::Message(
+                    "This installation must keep the runtime family used by its installer.".into(),
+                ));
+            }
+            wine.prefix = checked_setup_prefix(&self.data, id)
+                .ok_or_else(|| PackliftError::Message("Invalid program identifier.".into()))?;
+        } else if isolated {
             wine.prefix = game_prefix(&self.data, id, &wine.runtime)
                 .ok_or_else(|| PackliftError::Message("Invalid game identifier.".into()))?;
         }
@@ -2369,6 +2364,20 @@ fi"#
             if value {
                 wine.extra_env.insert(key.into(), "1".into());
             }
+        }
+        if isolated
+            && !wine
+                .prefix
+                .join(if wine.umu {
+                    "pfx/system.reg"
+                } else {
+                    "system.reg"
+                })
+                .is_file()
+        {
+            self.runner
+                .write("Preparing a Windows prefix for this game");
+            wine.prepare()?;
         }
         let argv = wine.command("wine", &arguments, cwd);
         let mut updated = record.clone();
@@ -2399,6 +2408,17 @@ fi"#
     }
 
     pub fn launch(&self, app: &Value) -> Result<()> {
+        let _appimage_lock = if app["method"] == "local" {
+            if let Some(image) = app["id"].as_str().and_then(|id| self.appimage_path(id)) {
+                let guard = operation(&self.data)?;
+                recover_appimage_stage(&image)?;
+                Some(guard)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let argv = app
             .get("exports")
             .and_then(Value::as_array)
@@ -2527,9 +2547,20 @@ fi"#
     }
 
     pub fn uninstall_game(&self, app: &Value) -> Result<()> {
+        self.uninstall_game_with_prefix(app, false)
+    }
+
+    pub fn uninstall_game_with_prefix(&self, app: &Value, delete_prefix: bool) -> Result<()> {
         let _operation = operation(&self.data)?;
+        if app["method"] != "wine" || app["game_shortcut"] != true {
+            return Err(PackliftError::Message(
+                "Choose a Windows game shortcut.".into(),
+            ));
+        }
+        if delete_prefix {
+            self.remove_managed_directory(app, "games")?;
+        }
         remove_exports(app, &self.applications, &self.data);
-        self.remove_managed_directory(app, "games")?;
         self.remove_unreferenced_icons(app)?;
         self.registry.remove(app)?;
         Ok(())
@@ -2549,6 +2580,9 @@ fi"#
     }
 
     fn uninstall_with_options(&self, app: &Value, delete_data: bool) -> Result<()> {
+        if app["method"] == "wine" && app["game_shortcut"] == true {
+            return self.uninstall_game(app);
+        }
         let _operation = operation(&self.data)?;
         self.runner.write("Removing the installed program");
         let method = app["method"].as_str().unwrap_or("");
@@ -2620,7 +2654,7 @@ fi"#
             }
         } else if method == "local" {
             self.remove_managed_directory(app, "installed")?;
-        } else if method == "wine" && !app["game_shortcut"].as_bool().unwrap_or(false) {
+        } else if method == "wine" && app["private_setup_prefix"] != true {
             if let Some(target) = app["windows_directory"].as_str().map(PathBuf::from) {
                 let prefix = self.data.join("wine/prefix/drive_c");
                 let permitted = target.starts_with(prefix.join("Program Files"))
@@ -3012,6 +3046,45 @@ fn windows_desktop_command(argv: &[String]) -> Vec<String> {
     result
 }
 
+/// Restore the previous extracted files if the image swap never finished.
+pub fn recover_appimage_stage(image: &Path) -> Result<()> {
+    let stage = image.with_file_name(".packlift-update");
+    let metadata = match fs::symlink_metadata(&stage) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_dir() {
+        return Err(PackliftError::Message(
+            "The AppImage work folder is invalid.".into(),
+        ));
+    }
+    let previous = stage.join("previous-payload");
+    let payload = image.with_file_name("payload");
+    // If the staged image is still here, the active image was never replaced.
+    if previous.is_dir() && (!payload.exists() || stage.join("program.AppImage").exists()) {
+        if payload.exists() {
+            fs::rename(&payload, stage.join("interrupted-payload"))?;
+        }
+        fs::rename(previous, payload)?;
+    }
+    fs::remove_dir_all(stage)?;
+    Ok(())
+}
+
+pub fn directory_file_bytes(path: &Path) -> std::io::Result<u64> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_file() {
+        return Ok(metadata.len());
+    }
+    if !metadata.is_dir() {
+        return Ok(0);
+    }
+    fs::read_dir(path)?.try_fold(0u64, |total, entry| {
+        directory_file_bytes(&entry?.path()).map(|size| total.saturating_add(size))
+    })
+}
+
 pub fn managed_appimage_path(data: &Path, id: &str) -> Option<PathBuf> {
     (id.len() == 20 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| data.join("installed").join(id).join("program.AppImage"))
@@ -3114,7 +3187,37 @@ pub fn game_prefix_directory(data: &Path, record: &Value) -> Option<PathBuf> {
 
 /// The C: drive whose containing folder is the prefix used by this runtime.
 pub fn windows_prefix_drive(data: &Path, runtime: &str) -> PathBuf {
-    let prefix = shared_windows_prefix(data);
+    prefix_drive(&shared_windows_prefix(data), runtime)
+}
+
+fn setup_prefix(data: &Path, id: &str) -> PathBuf {
+    data.join("windows").join(id).join("prefix")
+}
+
+fn checked_setup_prefix(data: &Path, id: &str) -> Option<PathBuf> {
+    (id.len() == 20 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| setup_prefix(data, id))
+}
+
+pub fn pending_setup_drive(data: &Path, package: &Package, runtime: &str) -> PathBuf {
+    let private = short_hash(&format!("{}:{}", package.kind, package.digest))
+        .ok()
+        .map(|id| setup_prefix(data, &id))
+        .filter(|prefix| prefix.is_dir());
+    prefix_drive(
+        &private.unwrap_or_else(|| shared_windows_prefix(data)),
+        runtime,
+    )
+}
+
+pub fn registered_windows_prefix(data: &Path, record: &Value) -> Option<PathBuf> {
+    if record["private_setup_prefix"] == true && record["method"] == "wine" {
+        return checked_setup_prefix(data, record["id"].as_str()?);
+    }
+    game_prefix_directory(data, record)
+}
+
+fn prefix_drive(prefix: &Path, runtime: &str) -> PathBuf {
     if runtime == "proton" {
         let proton_drive = prefix.join("pfx/drive_c");
         if proton_drive.is_dir() {
@@ -5314,6 +5417,96 @@ mod tests {
         assert!(manager.registry.apps().unwrap()[0]["appimage_update_source"].is_null());
         drop(manager);
         fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn pending_and_registered_setups_use_the_same_private_prefix() {
+        use super::{
+            fs, pending_setup_drive, registered_windows_prefix, setup_prefix, short_hash, Package,
+        };
+        let data =
+            std::env::temp_dir().join(format!("packlift-setup-prefix-{}", std::process::id()));
+        let package = Package {
+            kind: "msi".into(),
+            digest: "sample setup".into(),
+            ..Package::default()
+        };
+        let id = short_hash("msi:sample setup").unwrap();
+        let prefix = setup_prefix(&data, &id);
+        let drive = prefix.join("pfx/drive_c");
+        fs::create_dir_all(&drive).unwrap();
+        assert_eq!(pending_setup_drive(&data, &package, "proton"), drive);
+        let record = serde_json::json!({
+            "id": id, "method": "wine", "runtime": "proton", "private_setup_prefix": true
+        });
+        assert_eq!(registered_windows_prefix(&data, &record), Some(prefix));
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn uninstall_game_preserves_saves_unless_prefix_deletion_is_selected() {
+        use super::{fs, Installer};
+        let data = std::env::temp_dir().join(format!("packlift-keep-saves-{}", std::process::id()));
+        let manager = Installer::new(
+            std::sync::Arc::new(|_| {}),
+            Some(data.clone()),
+            Some(data.join("applications")),
+        )
+        .unwrap();
+        let id = "0123456789abcdef0123";
+        let directory = data.join("games").join(id);
+        let saves = directory.join("wine/drive_c/users/player/Documents");
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("save"), "progress").unwrap();
+        let game = serde_json::json!({
+            "id": id, "method": "wine", "game_shortcut": true, "directory": directory,
+        });
+        manager.registry.save(&game).unwrap();
+        manager.uninstall(&game).unwrap();
+        assert!(manager.registry.apps().unwrap().is_empty());
+        assert_eq!(fs::read_to_string(saves.join("save")).unwrap(), "progress");
+
+        manager.registry.save(&game).unwrap();
+        manager.uninstall_game_with_prefix(&game, true).unwrap();
+        assert!(!saves.exists());
+        drop(manager);
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn appimage_recovers_incomplete_swaps_and_removes_abandoned_staging() {
+        use std::fs;
+        let dir =
+            std::env::temp_dir().join(format!("packlift-recover-stage-{}", std::process::id()));
+        let image = dir.join("program.AppImage");
+        let stage = dir.join(".packlift-update");
+        let payload = dir.join("payload");
+        fs::create_dir_all(stage.join("previous-payload")).unwrap();
+        fs::write(stage.join("previous-payload/AppRun"), "previous").unwrap();
+        super::recover_appimage_stage(&image).unwrap();
+        assert_eq!(
+            fs::read_to_string(payload.join("AppRun")).unwrap(),
+            "previous"
+        );
+        assert!(!stage.exists());
+
+        fs::create_dir(&stage).unwrap();
+        fs::rename(&payload, stage.join("previous-payload")).unwrap();
+        fs::create_dir(&payload).unwrap();
+        fs::write(payload.join("AppRun"), "replacement").unwrap();
+        fs::write(stage.join("program.AppImage"), "staged").unwrap();
+        super::recover_appimage_stage(&image).unwrap();
+        assert_eq!(
+            fs::read_to_string(payload.join("AppRun")).unwrap(),
+            "previous"
+        );
+        assert!(!stage.exists());
+
+        fs::create_dir_all(stage.join("previous-payload")).unwrap();
+        super::recover_appimage_stage(&image).unwrap();
+        assert!(!stage.exists());
+        assert!(payload.is_dir());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
