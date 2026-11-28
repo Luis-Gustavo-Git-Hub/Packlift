@@ -12,7 +12,7 @@ use packlift::{
     appimage_download::{direct_appimage_source, download_direct, resolve_direct, DirectDownload},
     core::{PackliftError, Result},
     installer::{
-        directory_file_bytes, managed_appimage_path, normalize_appimage_source,
+        directory_file_bytes, managed_appimage_path_for_record, normalize_appimage_source,
         recover_appimage_stage,
     },
     system::{home_dir, host_access_available, operation, packlift_data_dir, LogHandler, Runner},
@@ -97,7 +97,7 @@ pub(super) fn appimage_settings(
     let Some(id) = record["id"].as_str().map(str::to_owned) else {
         return panel;
     };
-    let Some(path) = managed_appimage_path(&packlift_data_dir(), &id) else {
+    let Some(path) = managed_appimage_path_for_record(&packlift_data_dir(), record) else {
         return panel;
     };
     let options = adw::PreferencesGroup::new();
@@ -934,7 +934,7 @@ fn check_appimages(runner: &Runner) -> Result<Available> {
         let Some(id) = app["id"].as_str() else {
             continue;
         };
-        let Some(path) = managed_appimage_path(&data, id) else {
+        let Some(path) = managed_appimage_path_for_record(&data, &app) else {
             continue;
         };
         if !path.is_file() {
@@ -1418,16 +1418,16 @@ fn restore_appimage(id: &str, version: u64, log: LogHandler) -> Result<()> {
     let data = packlift_data_dir();
     let _operation = operation(&data)?;
     let runner = Runner::new(Some(data.clone()), log)?;
-    let path = managed_appimage_path(&data, id)
-        .filter(|path| path.is_file())
-        .ok_or_else(|| {
-            PackliftError::Message(tr("This AppImage is no longer in the library.").into())
-        })?;
     let registry = packlift::system::Registry::new(&data)?;
     let mut record = registry
         .apps()?
         .into_iter()
         .find(|app| app["id"].as_str() == Some(id) && app["method"] == "local")
+        .ok_or_else(|| {
+            PackliftError::Message(tr("This AppImage is no longer in the library.").into())
+        })?;
+    let path = managed_appimage_path_for_record(&data, &record)
+        .filter(|path| path.is_file())
         .ok_or_else(|| {
             PackliftError::Message(tr("This AppImage is no longer in the library.").into())
         })?;

@@ -125,6 +125,10 @@ Log copied to clipboard.|Log copiado para a área de transferência.|Registro co
 Packlift settings|Configurações do Packlift|Configuración de Packlift|Настройки Packlift|Packlift 设置
 Save|Salvar|Guardar|Сохранить|保存
 Default Windows runtime|Runtime padrão do Windows|Entorno predeterminado de Windows|Среда Windows по умолчанию|默认 Windows 运行环境
+Folder for new AppImages (optional)|Pasta para novos AppImages (opcional)||||
+Choose an AppImage folder…|Escolher pasta para AppImages…||||
+Packlift stores each new AppImage in its own folder under this location. Existing apps stay where they are.|O Packlift guarda cada novo AppImage em uma pasta própria neste local. Os aplicativos existentes permanecem onde estão.||||
+Leave blank to use Packlift's default location. This applies to future AppImage installs.|Deixe em branco para usar o local padrão do Packlift. Isso vale para futuras instalações de AppImage.||||
 Set as default for supported files|Definir como padrão para arquivos compatíveis|Establecer como predeterminado para archivos compatibles|Открывать поддерживаемые файлы по умолчанию|设为支持文件的默认应用
 Applies to your account for DEB, RPM, Arch packages, AppImage, EXE, MSI, SETUP and supported TAR archives.|Vale para sua conta e para pacotes DEB, RPM e Arch, AppImage, EXE, MSI, SETUP e arquivos TAR compatíveis.|Se aplica a tu cuenta para paquetes DEB, RPM y Arch, AppImage, EXE, MSI, SETUP y archivos TAR compatibles.|Настройка действует для вашей учётной записи и пакетов DEB, RPM, Arch, файлов AppImage, EXE, MSI, SETUP и поддерживаемых архивов TAR.|适用于您的账户和 DEB、RPM、Arch 软件包、AppImage、EXE、MSI、SETUP 以及受支持的 TAR 文件。
 Updating file associations…|Atualizando associações de arquivos…|Actualizando asociaciones de archivos…|Обновление ассоциаций файлов…|正在更新文件关联…
