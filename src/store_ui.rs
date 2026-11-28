@@ -3,7 +3,7 @@ use std::{
     collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque},
     hash::BuildHasher,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -20,6 +20,42 @@ use crate::{
 };
 
 type StoreChoice = (Remote, CatalogApp);
+
+const MAX_DISCOVERY_REQUESTS: usize = 3;
+const SEARCH_DEBOUNCE_MS: u32 = 200;
+static DISCOVERY_REQUESTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+
+struct DiscoveryRequestGuard;
+
+impl DiscoveryRequestGuard {
+    fn acquire() -> Self {
+        let (active, available) =
+            DISCOVERY_REQUESTS.get_or_init(|| (Mutex::new(0), Condvar::new()));
+        let mut active = active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active >= MAX_DISCOVERY_REQUESTS {
+            active = available
+                .wait(active)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for DiscoveryRequestGuard {
+    fn drop(&mut self) {
+        let (active, available) = DISCOVERY_REQUESTS
+            .get()
+            .expect("discovery request gate is initialized before acquiring a permit");
+        let mut active = active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        available.notify_one();
+    }
+}
 
 struct StoreView {
     window: glib::WeakRef<adw::ApplicationWindow>,
@@ -45,8 +81,8 @@ struct StoreView {
     page_colors: RefCell<HashMap<String, usize>>,
     banner_requested: RefCell<BTreeSet<String>>,
     page: Cell<usize>,
+    search_generation: Cell<u64>,
     busy: Cell<bool>,
-    pending_search: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -287,7 +323,7 @@ fn create_store(app: &adw::Application, window: &adw::ApplicationWindow) -> Stor
     search.set_placeholder_text(Some(tr("Search the store")));
     search.update_property(&[gtk::accessible::Property::Label(tr("Search the store"))]);
     search.set_hexpand(true);
-    search.set_search_delay(350);
+    search.set_search_delay(SEARCH_DEBOUNCE_MS);
     search_row.append(&search);
     let favorites = gtk::Button::from_icon_name("starred-symbolic");
     favorites.set_tooltip_text(Some(tr("Favorites")));
@@ -372,17 +408,13 @@ fn create_store(app: &adw::Application, window: &adw::ApplicationWindow) -> Stor
         page_colors: RefCell::new(HashMap::new()),
         banner_requested: RefCell::new(BTreeSet::new()),
         page: Cell::new(1),
+        search_generation: Cell::new(0),
         busy: Cell::new(false),
-        pending_search: Cell::new(false),
     });
     let weak = Rc::downgrade(&view);
     view.search.connect_search_changed(move |_| {
         if let Some(view) = weak.upgrade() {
-            if view.busy.get() {
-                view.pending_search.set(true);
-            } else {
-                view.new_search();
-            }
+            view.new_search();
         }
     });
     let weak = Rc::downgrade(&view);
@@ -414,6 +446,10 @@ fn create_store(app: &adw::Application, window: &adw::ApplicationWindow) -> Stor
         toolbar,
         search: view.search.clone(),
     }
+}
+
+fn search_result_is_current(result_generation: u64, current_generation: u64) -> bool {
+    result_generation == current_generation
 }
 
 fn store_loading_screen() -> (gtk::Box, gtk::Label) {
@@ -584,7 +620,8 @@ impl StoreView {
     }
 
     fn search_for(self: &Rc<Self>, query: String) {
-        self.pending_search.set(false);
+        self.search_generation
+            .set(self.search_generation.get().wrapping_add(1));
         if let Some(active) = self
             .catalog_search
             .borrow_mut()
@@ -634,22 +671,22 @@ impl StoreView {
             self.status.set_visible(false);
         }
         let view = self.clone();
+        let generation = self.search_generation.get();
         background(
             move || {
                 let result = worker().and_then(|runner| catalog_search.page(&runner, page));
                 (catalog_search, result)
             },
             move |(catalog_search, result)| {
+                if !search_result_is_current(generation, view.search_generation.get()) {
+                    return;
+                }
                 let mut catalog_search = catalog_search;
                 catalog_search.add_remotes(&view.remotes.borrow());
                 if let Some(installed) = view.installed.borrow().as_ref() {
                     catalog_search.exclude_installed(installed);
                 }
                 *view.catalog_search.borrow_mut() = Some(catalog_search);
-                if view.pending_search.get() {
-                    view.new_search();
-                    return;
-                }
                 view.set_busy(false);
                 match result {
                     Ok(mut results) => {
@@ -1033,9 +1070,24 @@ fn load_discovery_grid(
     color_offset: usize,
 ) {
     let (tile_owner, tile_remote, installed) = (window.clone(), remote.clone(), installed.clone());
+    let more = text_button(tr("More"));
+    more.add_css_class("pill");
+    more.set_halign(gtk::Align::Center);
+    more.set_visible(false);
+    let accessible = tr("More in {category}").replace("{category}", tr(title));
+    more.update_property(&[gtk::accessible::Property::Label(&accessible)]);
+    let (window, remote) = (window.clone(), remote.clone());
+    more.connect_clicked(move |_| {
+        if let Some(window) = window.upgrade() {
+            show_collection(&window, &remote, collection, tr(title));
+        }
+    });
     load_discovery_preview(
         panel,
-        move || Ok(store::discovery_page(&worker()?, collection, 1)?.apps),
+        move || {
+            let _permit = DiscoveryRequestGuard::acquire();
+            Ok(store::discovery_page(&worker()?, collection, 1)?.apps)
+        },
         move |apps| {
             let tiles = discovery_grid();
             let featured = collection == "mobile"
@@ -1066,18 +1118,8 @@ fn load_discovery_grid(
             }
             Some(tiles.upcast())
         },
+        Some(more.clone()),
     );
-    let more = text_button(tr("More"));
-    more.add_css_class("pill");
-    more.set_halign(gtk::Align::Center);
-    let accessible = tr("More in {category}").replace("{category}", tr(title));
-    more.update_property(&[gtk::accessible::Property::Label(&accessible)]);
-    let (window, remote) = (window.clone(), remote.clone());
-    more.connect_clicked(move |_| {
-        if let Some(window) = window.upgrade() {
-            show_collection(&window, &remote, collection, tr(title));
-        }
-    });
     panel.append(&more);
 }
 
@@ -1085,6 +1127,7 @@ fn load_discovery_preview<T: Send + 'static>(
     panel: &gtk::Box,
     fetch: impl Fn() -> crate::Result<T> + Send + Sync + 'static,
     render: impl Fn(T) -> Option<gtk::Widget> + 'static,
+    more: Option<gtk::Button>,
 ) {
     let preview = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let status = home_label(tr("Loading apps…"), "dim-label");
@@ -1097,6 +1140,7 @@ fn load_discovery_preview<T: Send + 'static>(
 
     let fetch = Arc::new(fetch);
     let render = Rc::new(render);
+    let more = more.map(|button| button.downgrade());
     let busy = Rc::new(Cell::new(false));
     let settled = Rc::new(Cell::new(false));
     let load = Rc::new({
@@ -1110,10 +1154,10 @@ fn load_discovery_preview<T: Send + 'static>(
             if settled.get() || busy.replace(true) {
                 return;
             }
-            retry.set_visible(false);
-            status.set_text(tr("Loading apps…"));
+            set_discovery_preview_state(DiscoveryPreviewState::Loading, &status, &retry, None);
             let fetch = fetch.clone();
             let render = render.clone();
+            let more = more.clone();
             let busy = busy.clone();
             let settled = settled.clone();
             let (preview, status, retry) =
@@ -1129,14 +1173,31 @@ fn load_discovery_preview<T: Send + 'static>(
                 if let Ok(Ok(data)) = result {
                     settled.set(true);
                     if let Some(content) = render(data) {
-                        status.set_visible(false);
+                        let more = more.as_ref().and_then(glib::WeakRef::upgrade);
+                        set_discovery_preview_state(
+                            DiscoveryPreviewState::Loaded,
+                            &status,
+                            &retry,
+                            more.as_ref(),
+                        );
                         preview.append(&content);
                     } else {
-                        status.set_text(tr("No apps found in this category."));
+                        let more = more.as_ref().and_then(glib::WeakRef::upgrade);
+                        set_discovery_preview_state(
+                            DiscoveryPreviewState::Empty,
+                            &status,
+                            &retry,
+                            more.as_ref(),
+                        );
                     }
                 } else {
-                    status.set_text(tr("Could not load apps in this category."));
-                    retry.set_visible(true);
+                    let more = more.as_ref().and_then(glib::WeakRef::upgrade);
+                    set_discovery_preview_state(
+                        DiscoveryPreviewState::Failed,
+                        &status,
+                        &retry,
+                        more.as_ref(),
+                    );
                 }
             });
         }
@@ -1144,6 +1205,132 @@ fn load_discovery_preview<T: Send + 'static>(
     let load_on_map = load.clone();
     preview.connect_map(move |_| load_on_map());
     retry.connect_clicked(move |_| load());
+}
+
+#[derive(Clone, Copy)]
+enum DiscoveryPreviewState {
+    Loading,
+    Loaded,
+    Empty,
+    Failed,
+}
+
+fn set_discovery_preview_state(
+    state: DiscoveryPreviewState,
+    status: &gtk::Label,
+    retry: &gtk::Button,
+    more: Option<&gtk::Button>,
+) {
+    match state {
+        DiscoveryPreviewState::Loading => {
+            status.set_text(tr("Loading apps…"));
+            status.set_visible(true);
+            retry.set_visible(false);
+            if let Some(more) = more {
+                more.set_visible(false);
+            }
+        }
+        DiscoveryPreviewState::Loaded => {
+            status.set_visible(false);
+            retry.set_visible(false);
+            if let Some(more) = more {
+                more.set_visible(true);
+            }
+        }
+        DiscoveryPreviewState::Empty => {
+            status.set_text(tr("No apps found in this category."));
+            status.set_visible(true);
+            retry.set_visible(false);
+            if let Some(more) = more {
+                more.set_visible(false);
+            }
+        }
+        DiscoveryPreviewState::Failed => {
+            status.set_text(tr("Could not load apps in this category."));
+            status.set_visible(true);
+            retry.set_visible(true);
+            if let Some(more) = more {
+                more.set_visible(false);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod discovery_preview_tests {
+    use super::*;
+
+    #[test]
+    fn failed_preview_keeps_retry_available_and_hides_more() {
+        crate::with_gtk_test(|| {
+            let status = gtk::Label::new(None);
+            let retry = gtk::Button::with_label("Try again");
+            let more = gtk::Button::with_label("More");
+
+            set_discovery_preview_state(
+                DiscoveryPreviewState::Loading,
+                &status,
+                &retry,
+                Some(&more),
+            );
+            assert!(status.is_visible());
+            assert!(!retry.is_visible());
+            assert!(!more.is_visible());
+
+            set_discovery_preview_state(
+                DiscoveryPreviewState::Failed,
+                &status,
+                &retry,
+                Some(&more),
+            );
+            assert_eq!(status.text(), tr("Could not load apps in this category."));
+            assert!(retry.is_visible());
+            assert!(!more.is_visible());
+
+            set_discovery_preview_state(
+                DiscoveryPreviewState::Loaded,
+                &status,
+                &retry,
+                Some(&more),
+            );
+            assert!(!status.is_visible());
+            assert!(!retry.is_visible());
+            assert!(more.is_visible());
+        });
+    }
+
+    #[test]
+    fn outdated_store_search_results_are_discarded() {
+        assert!(search_result_is_current(7, 7));
+        assert!(!search_result_is_current(6, 7));
+        assert_eq!(SEARCH_DEBOUNCE_MS, 200);
+    }
+
+    #[test]
+    fn discovery_requests_are_bounded_to_avoid_flathub_bursts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let threads = (0..12)
+            .map(|_| {
+                let (active, peak) = (active.clone(), peak.clone());
+                std::thread::spawn(move || {
+                    let _permit = DiscoveryRequestGuard::acquire();
+                    let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(count, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(10));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect::<Vec<_>>();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(peak.load(Ordering::SeqCst) <= MAX_DISCOVERY_REQUESTS);
+        assert!(peak.load(Ordering::SeqCst) > 1);
+    }
 }
 
 fn other_categories(window: &glib::WeakRef<adw::ApplicationWindow>) -> gtk::Box {
@@ -1737,6 +1924,7 @@ fn load_daily_feature(
     load_discovery_preview(
         section,
         move || {
+            let _permit = DiscoveryRequestGuard::acquire();
             let runner = worker()?;
             let mut apps = store::discovery_page(&runner, "trending", 1)?.apps;
             if apps.is_empty() {
@@ -1781,6 +1969,7 @@ fn load_daily_feature(
             }
             Some(app_card(&window, remote.clone(), app, color).upcast())
         },
+        None,
     );
 }
 
