@@ -139,18 +139,34 @@ impl Installer {
         };
         (
             value["runtime"].as_str().unwrap_or("wine").into(),
-            String::new(),
+            value["appimage_directory"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
         )
     }
 
-    pub fn save_preferences(&self, runtime: &str) -> Result<()> {
+    pub fn save_preferences(&self, runtime: &str, appimage_directory: &str) -> Result<()> {
         if runtime != "wine" && runtime != "proton" {
             return Err(PackliftError::Message("Choose Wine or Proton.".into()));
+        }
+        let appimage_directory = appimage_directory.trim();
+        if !appimage_directory.is_empty()
+            && (!Path::new(appimage_directory).is_absolute()
+                || !Path::new(appimage_directory).is_dir())
+        {
+            return Err(PackliftError::Message(
+                "Choose an existing AppImage folder or leave it blank.".into(),
+            ));
         }
         let temporary = self.data.join("preferences.tmp");
         fs::write(
             &temporary,
-            serde_json::to_vec(&json!({"runtime": runtime, "proton_path": ""}))?,
+            serde_json::to_vec(&json!({
+                "runtime": runtime,
+                "proton_path": "",
+                "appimage_directory": appimage_directory,
+            }))?,
         )?;
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
         fs::rename(temporary, self.data.join("preferences.json"))?;
@@ -1493,7 +1509,11 @@ fi"#
                 "This program is already registered in Packlift.".into(),
             ));
         }
-        let directory = self.data.join("installed").join(&identifier);
+        let directory = if package.kind == "appimage" {
+            appimage_install_directory(&self.data, &self.preferences().1, &identifier)?
+        } else {
+            self.data.join("installed").join(&identifier)
+        };
         fs::create_dir_all(&directory)?;
         let sandbox_only = !host_access_available();
         let result =
@@ -1653,6 +1673,9 @@ fi"#
         let mut app = json!({"id":identifier,"name":package.name,"version":package.version,"architecture":package.architecture,
             "method":"local","sandbox_only":sandbox_only,"source":package.path,"digest":package.digest,"directory":directory,
             "exports":[{"desktop":export,"name":package.name,"icon":icon,"argv":argv,"terminal":terminal}]});
+        if package.kind == "appimage" {
+            app["managed_appimage"] = json!(true);
+        }
         if !sandbox_only && package.kind == "appimage" {
             app["exports"][0]["window_id"] = json!(package.desktop_id);
             app["exports"][0]["startup_wm_class"] = json!(package.startup_wm_class);
@@ -2202,7 +2225,13 @@ fi"#
     }
 
     pub fn appimage_path(&self, id: &str) -> Option<PathBuf> {
-        managed_appimage_path(&self.data, id).filter(|path| path.is_file())
+        self.registry
+            .apps()
+            .ok()?
+            .into_iter()
+            .find(|record| record["id"].as_str() == Some(id) && record["method"] == "local")
+            .and_then(|record| managed_appimage_path_for_record(&self.data, &record))
+            .filter(|path| path.is_file())
     }
 
     pub fn set_appimage_update_source(&self, id: &str, source: &str) -> Result<Value> {
@@ -3088,6 +3117,35 @@ pub fn directory_file_bytes(path: &Path) -> std::io::Result<u64> {
 pub fn managed_appimage_path(data: &Path, id: &str) -> Option<PathBuf> {
     (id.len() == 20 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| data.join("installed").join(id).join("program.AppImage"))
+}
+
+fn appimage_install_directory(data: &Path, configured: &str, id: &str) -> Result<PathBuf> {
+    let default = managed_appimage_path(data, id)
+        .and_then(|path| path.parent().map(Path::to_owned))
+        .ok_or_else(|| PackliftError::Message("Invalid AppImage identifier.".into()))?;
+    if configured.is_empty() {
+        return Ok(default);
+    }
+    let folder = Path::new(configured);
+    if !folder.is_absolute() || !folder.is_dir() {
+        return Err(PackliftError::Message(
+            "The selected AppImage folder is not available. Choose another folder in Settings."
+                .into(),
+        ));
+    }
+    Ok(folder.join("Packlift").join(id))
+}
+
+pub fn managed_appimage_path_for_record(data: &Path, record: &Value) -> Option<PathBuf> {
+    let id = record["id"].as_str()?;
+    let default = managed_appimage_path(data, id)?;
+    if record["managed_appimage"] != true {
+        return Some(default);
+    }
+    let directory = record["directory"].as_str()?;
+    Path::new(directory)
+        .is_absolute()
+        .then(|| Path::new(directory).join("program.AppImage"))
 }
 
 pub fn normalize_appimage_source(input: &str) -> Result<Option<String>> {
@@ -5386,6 +5444,79 @@ mod tests {
             assert!(normalize_appimage_source(invalid).is_err(), "{invalid}");
         }
         assert!(managed_appimage_path(Path::new("/data"), "../other").is_none());
+    }
+
+    #[test]
+    fn appimage_install_folder_is_saved_and_validated() {
+        use super::{appimage_install_directory, fs, Installer};
+        use std::sync::Arc;
+
+        let temp =
+            std::env::temp_dir().join(format!("packlift-appimage-folder-{}", std::process::id()));
+        let folder = temp.join("Applications");
+        fs::create_dir_all(&folder).unwrap();
+        let installer = Installer::new(
+            Arc::new(|_| {}),
+            Some(temp.join("data")),
+            Some(temp.join("applications")),
+        )
+        .unwrap();
+        installer
+            .save_preferences("proton", &folder.to_string_lossy())
+            .unwrap();
+        assert_eq!(
+            installer.preferences(),
+            ("proton".into(), folder.to_string_lossy().into())
+        );
+        assert_eq!(
+            appimage_install_directory(&installer.data, "", "12345678901234567890").unwrap(),
+            installer.data.join("installed/12345678901234567890")
+        );
+        assert_eq!(
+            appimage_install_directory(
+                &installer.data,
+                &folder.to_string_lossy(),
+                "12345678901234567890"
+            )
+            .unwrap(),
+            folder.join("Packlift/12345678901234567890")
+        );
+        assert!(appimage_install_directory(
+            &installer.data,
+            "/path/that/does/not/exist",
+            "12345678901234567890"
+        )
+        .is_err());
+        assert!(installer.save_preferences("wine", "relative/path").is_err());
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn managed_appimage_paths_follow_the_recorded_install_directory() {
+        use super::{managed_appimage_path, managed_appimage_path_for_record, Path};
+
+        let data = Path::new("/data");
+        let default = serde_json::json!({"id":"0123456789abcdefabcd","method":"local"});
+        assert_eq!(
+            managed_appimage_path_for_record(data, &default),
+            managed_appimage_path(data, "0123456789abcdefabcd")
+        );
+        let custom = serde_json::json!({
+            "id":"0123456789abcdefabcd",
+            "method":"local",
+            "managed_appimage":true,
+            "directory":"/mnt/apps/Packlift/example"
+        });
+        assert_eq!(
+            managed_appimage_path_for_record(data, &custom),
+            Some(Path::new("/mnt/apps/Packlift/example/program.AppImage").into())
+        );
+        let invalid = serde_json::json!({
+            "id":"0123456789abcdefabcd",
+            "managed_appimage":true,
+            "directory":"relative/path"
+        });
+        assert!(managed_appimage_path_for_record(data, &invalid).is_none());
     }
 
     #[test]

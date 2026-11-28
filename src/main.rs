@@ -1166,9 +1166,12 @@ fn library_detail(
         "local"
             if record["id"]
                 .as_str()
-                .and_then(|id| {
-                    packlift::installer::managed_appimage_path(&packlift_data_dir(), id)
-                        .filter(|path| path.is_file())
+                .and_then(|_| {
+                    packlift::installer::managed_appimage_path_for_record(
+                        &packlift_data_dir(),
+                        &record,
+                    )
+                    .filter(|path| path.is_file())
                 })
                 .is_some() =>
         {
@@ -2467,6 +2470,55 @@ fn show_error(window: &adw::ApplicationWindow, message: &str) {
     copy.grab_focus();
 }
 
+fn append_appimage_folder_setting(
+    window: &adw::ApplicationWindow,
+    content: &gtk::Box,
+    initial: &str,
+) -> adw::EntryRow {
+    let appimage_folder = adw::EntryRow::builder()
+        .title(tr("Folder for new AppImages (optional)"))
+        .build();
+    appimage_folder.set_text(initial);
+    appimage_folder.set_tooltip_text(Some(tr(
+        "Packlift stores each new AppImage in its own folder under this location. Existing apps stay where they are.",
+    )));
+    let browse = gtk::Button::from_icon_name("folder-open-symbolic");
+    browse.add_css_class("flat");
+    browse.set_valign(gtk::Align::Center);
+    browse.set_tooltip_text(Some(tr("Choose an AppImage folder…")));
+    browse.update_property(&[gtk::accessible::Property::Label(tr(
+        "Choose an AppImage folder…",
+    ))]);
+    appimage_folder.add_suffix(&browse);
+    let owner = window.downgrade();
+    let target = appimage_folder.downgrade();
+    browse.connect_clicked(move |_| {
+        if let Some(window) = owner.upgrade() {
+            let target = target.clone();
+            gtk::FileDialog::builder()
+                .title(tr("Choose an AppImage folder…"))
+                .build()
+                .select_folder(Some(&window), gio::Cancellable::NONE, move |result| {
+                    if let (Some(row), Ok(folder)) = (target.upgrade(), result) {
+                        if let Some(path) = folder.path() {
+                            row.set_text(&path.to_string_lossy());
+                        }
+                    }
+                });
+        }
+    });
+    content.append(&appimage_folder);
+    let folder_note = gtk::Label::new(Some(tr(
+        "Leave blank to use Packlift's default location. This applies to future AppImage installs.",
+    )));
+    folder_note.set_wrap(true);
+    folder_note.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    folder_note.set_xalign(0.0);
+    folder_note.add_css_class("dim-label");
+    content.append(&folder_note);
+    appimage_folder
+}
+
 fn settings_dialog(window: &adw::ApplicationWindow) {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
     content.set_margin_top(12);
@@ -2485,6 +2537,13 @@ fn settings_dialog(window: &adw::ApplicationWindow) {
     }
     content.append(&gtk::Label::new(Some(tr("Default Windows runtime"))));
     content.append(&choices);
+
+    let appimage_folder = append_appimage_folder_setting(
+        window,
+        &content,
+        &installer().map(|m| m.preferences().1).unwrap_or_default(),
+    );
+
     let associations = text_button(tr("Set as default for supported files"));
     associations.set_sensitive(host_access_available());
     let association_status = gtk::Label::new(Some(
@@ -2541,10 +2600,11 @@ fn settings_dialog(window: &adw::ApplicationWindow) {
         } else {
             "wine"
         };
+        let appimage_folder = appimage_folder.text().to_string();
         if let Some(window) = weak_window.upgrade() {
             if let Some(app) = window.application().and_downcast::<adw::Application>() {
                 run_job(&app, &window, tr("Saving settings"), move |logger| {
-                    installer_with_output(logger)?.save_preferences(runtime)?;
+                    installer_with_output(logger)?.save_preferences(runtime, &appimage_folder)?;
                     Ok(None)
                 });
             }
@@ -2781,5 +2841,44 @@ mod package_review_tests {
             child = widget.next_sibling();
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod appimage_folder_settings_tests {
+    use super::*;
+
+    fn has_folder_picker(widget: &gtk::Widget) -> bool {
+        if widget.downcast_ref::<gtk::Button>().is_some_and(|button| {
+            button.tooltip_text().as_deref() == Some(tr("Choose an AppImage folder…"))
+        }) {
+            return true;
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            if has_folder_picker(&widget) {
+                return true;
+            }
+            child = widget.next_sibling();
+        }
+        false
+    }
+
+    #[test]
+    fn appimage_folder_setting_shows_a_persisted_path_and_folder_picker() {
+        with_gtk_test(|| {
+            let app = adw::Application::builder()
+                .application_id("io.github.luis_gustavo_git_hub.Packlift.SettingsTest")
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let window = adw::ApplicationWindow::builder().application(&app).build();
+            let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            let row = append_appimage_folder_setting(&window, &content, "/home/test/Apps");
+            assert_eq!(row.text(), "/home/test/Apps");
+            assert_eq!(row.title(), tr("Folder for new AppImages (optional)"));
+            assert!(has_folder_picker(&content.clone().upcast::<gtk::Widget>()));
+            assert!(row.parent().is_some());
+            window.close();
+        });
     }
 }
