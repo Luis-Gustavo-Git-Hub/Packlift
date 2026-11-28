@@ -3126,7 +3126,8 @@ pub fn normalize_appimage_source(input: &str) -> Result<Option<String>> {
         return Ok(Some(input.to_owned()));
     }
     Err(PackliftError::Message(
-        "Use an HTTPS .zsync or .AppImage link, or a supported release source.".into(),
+        "Use an HTTPS .zsync link, an HTTPS or FTP .AppImage link, or a supported release source."
+            .into(),
     ))
 }
 
@@ -5363,6 +5364,11 @@ mod tests {
             normalize_appimage_source(direct).unwrap().as_deref(),
             Some(direct)
         );
+        let ftp = "ftp://downloads.example.org/pub/app.AppImage";
+        assert_eq!(
+            normalize_appimage_source(ftp).unwrap().as_deref(),
+            Some(ftp)
+        );
         let release = "gh-releases-zsync|owner|app|latest|app-*.AppImage.zsync";
         assert_eq!(
             normalize_appimage_source(release).unwrap().as_deref(),
@@ -5372,6 +5378,8 @@ mod tests {
             "http://example.org/app.zsync",
             "https://example.org/app.zip",
             "https://user@example.org/app.zsync",
+            "ftp://user@downloads.example.org/pub/app.AppImage",
+            "ftp://downloads.example.org/pub/app.zip",
             "zsync|file:///tmp/app.zsync",
             "gh-releases-zsync|owner|app|latest|../app.zsync",
         ] {

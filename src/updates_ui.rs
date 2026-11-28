@@ -111,7 +111,7 @@ pub(super) fn appimage_settings(
     options.add(&source);
     panel.append(&options);
     panel.append(&home_label(
-        tr("Use the publisher’s HTTPS .zsync or .AppImage link, or a release source. Leave blank to use the AppImage’s own source."),
+        tr("Use an HTTPS .zsync link, an HTTPS or FTP .AppImage link, or a release source. Leave blank to use the AppImage’s own source."),
         "dim-label",
     ));
     let formats = adw::ExpanderRow::builder()
@@ -294,8 +294,8 @@ pub(super) fn appimage_settings(
                     tr("Update source saved.").to_owned()
                 }
                 Err(error) => match error.to_string().as_str() {
-                    "Use an HTTPS .zsync or .AppImage link, or a supported release source." => {
-                        tr("Use an HTTPS .zsync or .AppImage link, or a supported release source.")
+                    "Use an HTTPS .zsync link, an HTTPS or FTP .AppImage link, or a supported release source." => {
+                        tr("Use an HTTPS .zsync link, an HTTPS or FTP .AppImage link, or a supported release source.")
                             .into()
                     }
                     message => message.to_owned(),
