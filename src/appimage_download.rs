@@ -14,6 +14,12 @@ pub fn direct_appimage_source(source: &str) -> bool {
                 .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("AppImage"))
         });
     }
+    if let Some(url) = source.strip_prefix("ftp://") {
+        return split_ftp(url).is_some_and(|(_, path)| {
+            path.rsplit_once('.')
+                .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("AppImage"))
+        });
+    }
     release_parts(source).is_some()
 }
 
@@ -27,6 +33,22 @@ fn split_https(value: &str) -> Option<(&str, &str)> {
         && !path.contains(['?', '#', '\\', '|', '%'])
         && !value.chars().any(|c| c.is_control() || c.is_whitespace()))
     .then_some((host, path))
+}
+
+fn split_ftp(value: &str) -> Option<(&str, &str)> {
+    let (authority, path) = value.split_once('/')?;
+    let (host, port) = authority
+        .split_once(':')
+        .map_or((authority, None), |(host, port)| (host, Some(port)));
+    (!host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && port.is_none_or(|port| port.parse::<u16>().is_ok_and(|number| number != 0))
+        && !path.is_empty()
+        && !path.contains(['?', '#', '\\', '|', '%'])
+        && !value.chars().any(|c| c.is_control() || c.is_whitespace()))
+    .then_some((authority, path))
 }
 
 fn release_parts(source: &str) -> Option<(&str, &str, &str, &str)> {
@@ -70,33 +92,28 @@ pub struct DirectDownload {
     pub condition: Option<String>,
 }
 
-fn curl_args(limit: u64, seconds: u64) -> Vec<String> {
-    [
-        "curl",
-        "--disable",
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--globoff",
-        "--max-redirs",
-        "5",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .chain([
+fn curl_args(limit: u64, seconds: u64, protocol: &str) -> Vec<String> {
+    vec![
+        "curl".into(),
+        "--disable".into(),
+        "--fail".into(),
+        "--silent".into(),
+        "--show-error".into(),
+        "--location".into(),
+        "--globoff".into(),
+        "--max-redirs".into(),
+        "5".into(),
+        "--proto".into(),
+        format!("={protocol}"),
+        "--proto-redir".into(),
+        format!("={protocol}"),
+        "--connect-timeout".into(),
+        "10".into(),
+        "--max-time".into(),
         seconds.to_string(),
         "--max-filesize".into(),
         limit.to_string(),
-    ])
-    .collect()
+    ]
 }
 
 fn local_curl(runner: &Runner) -> bool {
@@ -104,7 +121,12 @@ fn local_curl(runner: &Runner) -> bool {
 }
 
 fn remote_text(runner: &Runner, url: &str, extra: &[&str], limit: u64) -> Result<String> {
-    let mut args = curl_args(limit, 30);
+    let protocol = if url.starts_with("ftp://") {
+        "ftp"
+    } else {
+        "https"
+    };
+    let mut args = curl_args(limit, 30, protocol);
     args.extend(extra.iter().map(|arg| (*arg).to_owned()));
     args.extend(["--".into(), url.into()]);
     let bytes = runner.capture_bytes_limited(&args, local_curl(runner), limit)?;
@@ -128,8 +150,42 @@ pub fn resolve_direct(runner: &Runner, source: &str) -> Result<DirectDownload> {
         let response = remote_text(runner, &api, &[], 2 * 1024 * 1024)?;
         return select_release(serde_json::from_str(&response)?, kind, pattern);
     }
+    if source.starts_with("ftp://") {
+        let response = remote_text(runner, source, &["--head"], 64 * 1024)?;
+        return ftp_static_version(source, &response);
+    }
     let response = remote_text(runner, source, &["--head"], 64 * 1024)?;
     static_version(source, &response)
+}
+
+fn ftp_static_version(source: &str, headers: &str) -> Result<DirectDownload> {
+    let mut modified = None;
+    let mut size = None;
+    for line in headers.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim();
+            if value.is_empty() || value.contains(char::is_control) {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("last-modified") {
+                modified = Some(value);
+            } else if name.eq_ignore_ascii_case("content-length") {
+                size = value.parse::<u64>().ok();
+            }
+        }
+    }
+    let (Some(modified), Some(size)) = (modified, size) else {
+        return Err(PackliftError::Message(
+            "The FTP server must provide the AppImage modification time and size.".into(),
+        ));
+    };
+    Ok(DirectDownload {
+        url: source.into(),
+        version: format!("ftp:{modified}:{size}"),
+        checksum: None,
+        checksum_url: None,
+        condition: None,
+    })
 }
 
 fn static_version(source: &str, headers: &str) -> Result<DirectDownload> {
@@ -251,7 +307,12 @@ pub fn download_direct(runner: &Runner, release: &DirectDownload, target: &Path)
             "There is no free space for the AppImage download.".into(),
         ));
     }
-    let mut args = curl_args(limit, 1800);
+    let protocol = if release.url.starts_with("ftp://") {
+        "ftp"
+    } else {
+        "https"
+    };
+    let mut args = curl_args(limit, 1800, protocol);
     if let Some(condition) = &release.condition {
         args.extend(["--header".into(), condition.clone()]);
     }
@@ -311,6 +372,19 @@ mod tests {
         assert!(!direct_appimage_source(
             "http://example.org/files/app.AppImage"
         ));
+        assert!(direct_appimage_source(
+            "ftp://downloads.example.org/pub/app.AppImage"
+        ));
+        assert!(direct_appimage_source(
+            "ftp://downloads.example.org:2121/pub/app.AppImage"
+        ));
+        for source in [
+            "ftp://user@downloads.example.org/pub/app.AppImage",
+            "ftp://downloads.example.org/pub/app.AppImage?download=1",
+            "ftp://downloads.example.org/pub/not-an-app.tar.gz",
+        ] {
+            assert!(!direct_appimage_source(source));
+        }
     }
 
     #[test]
@@ -338,6 +412,17 @@ mod tests {
             static_download.condition.as_deref(),
             Some("If-Unmodified-Since: Sat, 28 Nov 2026 00:00:00 GMT")
         );
+        let ftp = ftp_static_version(
+            "ftp://downloads.example.org/pub/app.AppImage",
+            "Last-Modified: Sat, 28 Nov 2026 00:00:00 GMT\r\nContent-Length: 42\r\n",
+        )
+        .unwrap();
+        assert_eq!(ftp.version, "ftp:Sat, 28 Nov 2026 00:00:00 GMT:42");
+        assert!(ftp_static_version(
+            "ftp://downloads.example.org/pub/app.AppImage",
+            "Content-Length: 42\r\n"
+        )
+        .is_err());
     }
 
     #[test]

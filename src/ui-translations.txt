@@ -553,8 +553,8 @@ There is not enough free space to update this AppImage.|Não há espaço livre s
 The saved AppImage failed its integrity check.|A versão salva do AppImage falhou na verificação de integridade.|||
 This installation must keep the runtime family used by its installer.|Esta instalação precisa manter a família de runtime usada pelo instalador.|||
 The private prefix, including saves and settings, will stay on disk.|O prefixo privado, incluindo saves e configurações, ficará no disco.|||
-Use the publisher’s HTTPS .zsync or .AppImage link, or a release source. Leave blank to use the AppImage’s own source.|Use o link HTTPS .zsync ou .AppImage do desenvolvedor, ou uma fonte de releases. Deixe em branco para usar a fonte embutida.|||
+Use an HTTPS .zsync link, an HTTPS or FTP .AppImage link, or a release source. Leave blank to use the AppImage’s own source.|Use um link HTTPS .zsync, um link HTTPS ou FTP de .AppImage, ou uma fonte de releases. Deixe em branco para usar a fonte embutida.|||
 Release source formats|Formatos de fonte de releases|||
-Use an HTTPS .zsync or .AppImage link, or a supported release source.|Use um link HTTPS .zsync ou .AppImage, ou uma fonte de releases compatível.|||
+Use an HTTPS .zsync link, an HTTPS or FTP .AppImage link, or a supported release source.|Use um link HTTPS .zsync, um link HTTPS ou FTP de .AppImage, ou uma fonte de releases compatível.|||
 The download is not an AppImage for the same architecture.|O download não é um AppImage para a mesma arquitetura.|||
 The AppImage source changed during download. Check for updates again.|A fonte do AppImage mudou durante o download. Verifique as atualizações novamente.|||
