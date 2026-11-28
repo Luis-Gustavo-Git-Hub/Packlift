@@ -85,6 +85,7 @@ fn main() -> glib::ExitCode {
             let css = gtk::CssProvider::new();
             css.load_from_data(&[
                 "scrollbar.vertical { opacity: 0; }
+                 .packlift-package-review-scroll scrollbar.vertical { opacity: 1; }
                  .packlift-home-hero { padding: 20px; border-radius: 16px; background-color: alpha(@accent_bg_color, 0.12); border: 1px solid alpha(@accent_bg_color, 0.25); }
                  .packlift-home-icon { color: @accent_color; padding: 10px; border-radius: 12px; background-color: alpha(@accent_bg_color, 0.15); }
                  .packlift-package-hero { padding: 16px; border-radius: 14px; background-image: linear-gradient(125deg, alpha(@accent_bg_color, 0.17), alpha(@accent_bg_color, 0.04)); border: 1px solid alpha(@accent_bg_color, 0.22); }
@@ -1253,8 +1254,7 @@ fn open_package_review(
     parent: Option<&adw::ApplicationWindow>,
     path: &Path,
 ) {
-    let window = adw::ApplicationWindow::new(app);
-    window.set_default_size(470, -1);
+    let window = package_review_window(app);
     if let Some(parent) = parent {
         window.add_css_class("packlift-package-window");
         window.set_transient_for(Some(parent));
@@ -1268,11 +1268,17 @@ fn open_package_review(
     review_package(app, &window, path);
 }
 
+fn package_review_window(app: &adw::Application) -> adw::ApplicationWindow {
+    let window = adw::ApplicationWindow::new(app);
+    window.set_default_size(620, 540);
+    window
+}
+
 fn package_review_scroll(body: &gtk::Box) -> gtk::ScrolledWindow {
     let scroll = gtk::ScrolledWindow::new();
-    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
-    scroll.set_propagate_natural_height(true);
-    scroll.set_max_content_height(480);
+    scroll.add_css_class("packlift-package-review-scroll");
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_overlay_scrolling(false);
     scroll.set_child(Some(body));
     scroll
 }
@@ -1318,6 +1324,7 @@ fn review_package(app: &adw::Application, window: &adw::ApplicationWindow, path:
     let loading = gtk::Box::new(gtk::Orientation::Vertical, 12);
     loading.set_halign(gtk::Align::Center);
     loading.set_valign(gtk::Align::Center);
+    loading.set_vexpand(true);
     let spinner = gtk::Spinner::new();
     spinner.set_size_request(32, 32);
     spinner.start();
@@ -2588,8 +2595,9 @@ mod package_review_tests {
             .application_id("io.github.luis_gustavo_git_hub.Packlift.ReviewTest")
             .build();
         app.register(None::<&gio::Cancellable>).unwrap();
-        let window = adw::ApplicationWindow::new(&app);
+        let window = package_review_window(&app);
         let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&adw::HeaderBar::new());
         let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
         body.append(&gtk::Label::new(Some("Analyzing package")));
         let scroll = package_review_scroll(&body);
@@ -2662,6 +2670,31 @@ mod package_review_tests {
         assert_review_body_remains_in_original_scroll(&fixture);
         assert!(fixture.body.first_child().unwrap().is::<gtk::Box>());
 
+        assert_eq!(fixture.window.default_size(), (620, 540));
+        assert_eq!(
+            fixture.scroll.vscrollbar_policy(),
+            gtk::PolicyType::Automatic
+        );
+        assert!(!fixture.scroll.is_overlay_scrolling());
+
+        // A long package review must scroll in a smaller window while the
+        // install controls remain outside the scrolling area.
+        let tail = gtk::Label::new(Some("Last package detail"));
+        tail.set_height_request(640);
+        fixture.body.append(&tail);
+        fixture.window.present();
+        fixture.toolbar.allocate(440, 320, -1, None);
+        let adjustment = fixture.scroll.vadjustment();
+        let end = adjustment.upper() - adjustment.page_size();
+        assert!(end > 0.0);
+        adjustment.set_value(end);
+        assert_eq!(adjustment.value(), end);
+        assert!(fixture.scroll.vscrollbar().is_child_visible());
+        let install = find_install_button(fixture.toolbar.upcast_ref()).unwrap();
+        assert!(!install.is_ancestor(&fixture.scroll));
+        let bounds = install.compute_bounds(&fixture.toolbar).unwrap();
+        assert!(bounds.y() + bounds.height() <= 320.0);
+
         clear_package_review_body(&fixture.body);
 
         populate_package_review(
@@ -2675,5 +2708,23 @@ mod package_review_tests {
 
         assert_review_body_remains_in_original_scroll(&fixture);
         assert!(fixture.body.first_child().unwrap().is::<gtk::Label>());
+        fixture.window.close();
+    }
+
+    fn find_install_button(widget: &gtk::Widget) -> Option<gtk::Button> {
+        if let Some(button) = widget
+            .downcast_ref::<gtk::Button>()
+            .filter(|button| button.label().as_deref() == Some(tr("Install")))
+        {
+            return Some(button.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            if let Some(button) = find_install_button(&widget) {
+                return Some(button);
+            }
+            child = widget.next_sibling();
+        }
+        None
     }
 }
