@@ -3095,6 +3095,9 @@ pub fn normalize_appimage_source(input: &str) -> Result<Option<String>> {
     if input.is_empty() {
         return Ok(None);
     }
+    if crate::appimage_download::direct_appimage_source(input) {
+        return Ok(Some(input.to_owned()));
+    }
     let safe = !input
         .chars()
         .any(|character| character.is_control() || character.is_whitespace());
@@ -3123,7 +3126,7 @@ pub fn normalize_appimage_source(input: &str) -> Result<Option<String>> {
         return Ok(Some(input.to_owned()));
     }
     Err(PackliftError::Message(
-        "Use an HTTPS .zsync link or a supported release update string.".into(),
+        "Use an HTTPS .zsync or .AppImage link, or a supported release source.".into(),
     ))
 }
 
@@ -5355,6 +5358,11 @@ mod tests {
             Some(format!("zsync|{url}"))
         );
         assert_eq!(normalize_appimage_source("  ").unwrap(), None);
+        let direct = "https://example.org/app.AppImage";
+        assert_eq!(
+            normalize_appimage_source(direct).unwrap().as_deref(),
+            Some(direct)
+        );
         let release = "gh-releases-zsync|owner|app|latest|app-*.AppImage.zsync";
         assert_eq!(
             normalize_appimage_source(release).unwrap().as_deref(),
@@ -5362,7 +5370,7 @@ mod tests {
         );
         for invalid in [
             "http://example.org/app.zsync",
-            "https://example.org/app.AppImage",
+            "https://example.org/app.zip",
             "https://user@example.org/app.zsync",
             "zsync|file:///tmp/app.zsync",
             "gh-releases-zsync|owner|app|latest|../app.zsync",

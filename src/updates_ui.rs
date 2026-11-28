@@ -9,6 +9,7 @@ use std::{
 
 use adw::prelude::*;
 use packlift::{
+    appimage_download::{direct_appimage_source, download_direct, resolve_direct, DirectDownload},
     core::{PackliftError, Result},
     installer::{
         directory_file_bytes, managed_appimage_path, normalize_appimage_source,
@@ -45,6 +46,7 @@ struct AppImageUpdate {
     id: String,
     path: std::path::PathBuf,
     source: Option<String>,
+    download: Option<DirectDownload>,
 }
 
 impl AppImageUpdate {
@@ -109,9 +111,23 @@ pub(super) fn appimage_settings(
     options.add(&source);
     panel.append(&options);
     panel.append(&home_label(
-        tr("Use a .zsync link from the publisher. Leave blank to use the AppImage's own source."),
+        tr("Use the publisher’s HTTPS .zsync or .AppImage link, or a release source. Leave blank to use the AppImage’s own source."),
         "dim-label",
     ));
+    let formats = adw::ExpanderRow::builder()
+        .title(tr("Release source formats"))
+        .build();
+    let example = home_label(
+        "github|https://github.com/owner/project|*-x86_64.AppImage\ngitlab|https://gitlab.com/group/project|*-x86_64.AppImage\ncodeberg|https://codeberg.org/owner/project|*-x86_64.AppImage\nforgejo|https://forge.example.org/owner/project|*-x86_64.AppImage",
+        "dim-label",
+    );
+    example.set_selectable(true);
+    example.set_margin_start(12);
+    example.set_margin_end(12);
+    example.set_margin_top(8);
+    example.set_margin_bottom(8);
+    formats.add_row(&example);
+    options.add(&formats);
     let status = home_label("", "dim-label");
     status.set_visible(false);
     panel.append(&status);
@@ -278,8 +294,9 @@ pub(super) fn appimage_settings(
                     tr("Update source saved.").to_owned()
                 }
                 Err(error) => match error.to_string().as_str() {
-                    "Use an HTTPS .zsync link or a supported release update string." => {
-                        tr("Use an HTTPS .zsync link or a supported release update string.").into()
+                    "Use an HTTPS .zsync or .AppImage link, or a supported release source." => {
+                        tr("Use an HTTPS .zsync or .AppImage link, or a supported release source.")
+                            .into()
                     }
                     message => message.to_owned(),
                 },
@@ -776,9 +793,6 @@ fn apply_due_update(source: Source, log: LogHandler) -> Result<()> {
         }
         Source::AppImages => {
             let runner = Runner::new(None, log.clone())?;
-            if appimage_updater(&runner).is_none() {
-                return Ok(());
-            }
             let available = check_appimages(&runner)?;
             if available.available {
                 apply_with_mode(&available.backend, log, true)?;
@@ -889,13 +903,22 @@ fn appimage_updater(runner: &Runner) -> Option<(&'static str, bool)> {
     }
 }
 
+fn active_release_tag(record: &serde_json::Value) -> Option<&str> {
+    let applied = &record["appimage_direct_version"];
+    applied["source"]
+        .as_str()
+        .filter(|source| !source.starts_with("https://"))?;
+    applied["version"].as_str()
+}
+
+fn direct_version_matches(record: &serde_json::Value, source: &str, version: &str) -> bool {
+    let applied = &record["appimage_direct_version"];
+    applied["source"].as_str() == Some(source) && applied["version"].as_str() == Some(version)
+}
+
 fn check_appimages(runner: &Runner) -> Result<Available> {
     use packlift::system::Registry;
-    let Some((updater, local)) = appimage_updater(runner) else {
-        return Err(PackliftError::Message(
-            tr("AppImage update support is unavailable.").into(),
-        ));
-    };
+    let updater = appimage_updater(runner);
     let data = packlift_data_dir();
     let registry = Registry::new(&data)?;
     let mut updates = Vec::new();
@@ -942,6 +965,30 @@ fn check_appimages(runner: &Runner) -> Result<Available> {
                 continue;
             }
         };
+        if let Some(source) = source
+            .as_deref()
+            .filter(|source| direct_appimage_source(source))
+        {
+            supported += 1;
+            match resolve_direct(runner, source) {
+                Ok(download) if !direct_version_matches(&app, source, &download.version) => {
+                    names.push(name.to_owned());
+                    updates.push(AppImageUpdate {
+                        id: id.to_owned(),
+                        path,
+                        source: Some(source.to_owned()),
+                        download: Some(download),
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => failed.push(format!("{name}: {error}")),
+            }
+            continue;
+        }
+        let Some((updater, local)) = updater else {
+            unsupported += 1;
+            continue;
+        };
         if source.is_some() && updater == "appimageupdatetool" {
             failed.push(format!(
                 "{name}: {}",
@@ -953,6 +1000,7 @@ fn check_appimages(runner: &Runner) -> Result<Available> {
             id: id.to_owned(),
             path,
             source,
+            download: None,
         };
         if target.source.is_none() {
             let describe = runner.capture(&target.command(updater, "--describe"), local);
@@ -1007,7 +1055,10 @@ fn check_appimages(runner: &Runner) -> Result<Available> {
     }
 
     Ok(Available {
-        backend: Backend::AppImages(updater.to_owned(), updates),
+        backend: Backend::AppImages(
+            updater.map_or_else(String::new, |(name, _)| name.to_owned()),
+            updates,
+        ),
         available: !names.is_empty(),
         packages: names,
         runtime_updates: 0,
@@ -1172,7 +1223,8 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
             }
         }
         Backend::AppImages(updater, paths) => {
-            let records = packlift::system::Registry::new(&runner.data)?.apps()?;
+            let registry = packlift::system::Registry::new(&runner.data)?;
+            let records = registry.apps()?;
             for target in paths {
                 let current = records
                     .iter()
@@ -1190,6 +1242,13 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
                 {
                     continue;
                 }
+                if target.download.as_ref().is_some_and(|download| {
+                    target.source.as_deref().is_some_and(|source| {
+                        direct_version_matches(app, source, &download.version)
+                    })
+                }) {
+                    continue;
+                }
                 let host_app = app["sandbox_only"] != true;
                 if appimage_in_use(&runner, &target.path, host_app)? {
                     if noninteractive {
@@ -1203,8 +1262,31 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
                     &runner,
                     &target.path,
                     host_app,
-                    target.source.as_deref(),
+                    (
+                        app["appimage_direct_version"]["source"]
+                            .as_str()
+                            .or(target.source.as_deref()),
+                        active_release_tag(app),
+                    ),
                     |staged| {
+                        if let (Some(download), Some(source)) =
+                            (&target.download, target.source.as_deref())
+                        {
+                            download_direct(&runner, download, staged)?;
+                            let (kind, arch) = packlift::core::detect(staged)?;
+                            let (_, previous_arch) = packlift::core::detect(&target.path)?;
+                            if kind != "appimage" || arch != previous_arch {
+                                return Err(PackliftError::Message(
+                                    tr("The download is not an AppImage for the same architecture.").into(),
+                                ));
+                            }
+                            if resolve_direct(&runner, source)? != *download {
+                                return Err(PackliftError::Message(
+                                    tr("The AppImage source changed during download. Check for updates again.").into(),
+                                ));
+                            }
+                            return Ok(());
+                        }
                         fs::copy(&target.path, staged)?;
                         let target = AppImageUpdate {
                             path: staged.to_owned(),
@@ -1220,6 +1302,12 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
                     },
                 )?;
                 if applied {
+                    let mut record = app.clone();
+                    record["appimage_direct_version"] = target.download.as_ref().map_or(
+                        serde_json::Value::Null,
+                        |download| serde_json::json!({"source": target.source, "version": download.version}),
+                    );
+                    registry.save(&record)?;
                     clear_appimage_hold(&target.path)?;
                 } else if noninteractive {
                     runner.write("Skipping an AppImage opened during the update");
@@ -1336,7 +1424,7 @@ fn restore_appimage(id: &str, version: u64, log: LogHandler) -> Result<()> {
             PackliftError::Message(tr("This AppImage is no longer in the library.").into())
         })?;
     let registry = packlift::system::Registry::new(&data)?;
-    let record = registry
+    let mut record = registry
         .apps()?
         .into_iter()
         .find(|app| app["id"].as_str() == Some(id) && app["method"] == "local")
@@ -1362,14 +1450,22 @@ fn restore_appimage(id: &str, version: u64, log: LogHandler) -> Result<()> {
             ));
         }
     }
-    let current_source = record["appimage_update_source"].as_str();
+    let current_source = record["appimage_direct_version"]["source"]
+        .as_str()
+        .or(record["appimage_update_source"].as_str());
     let hold = path.with_file_name("hold-appimage-version");
     let already_held = hold.exists();
     fs::write(&hold, [])?;
-    let result = replace_appimage(&runner, &path, host_app, current_source, |stage| {
-        fs::copy(source, stage)?;
-        Ok(())
-    })
+    let result = replace_appimage(
+        &runner,
+        &path,
+        host_app,
+        (current_source, active_release_tag(&record)),
+        |stage| {
+            fs::copy(source, stage)?;
+            Ok(())
+        },
+    )
     .and_then(|was_restored| {
         if was_restored {
             Ok(())
@@ -1377,6 +1473,10 @@ fn restore_appimage(id: &str, version: u64, log: LogHandler) -> Result<()> {
             Err(close_running_appimage())
         }
     });
+    if result.is_ok() && !record["appimage_direct_version"].is_null() {
+        record["appimage_direct_version"] = serde_json::Value::Null;
+        registry.save(&record)?;
+    }
     if result.is_err() && !already_held {
         let _ = clear_appimage_hold(&path);
     }
@@ -1485,7 +1585,7 @@ fn replace_appimage(
     runner: &Runner,
     image: &std::path::Path,
     host_app: bool,
-    source: Option<&str>,
+    (source, version): (Option<&str>, Option<&str>),
     prepare: impl FnOnce(&std::path::Path) -> Result<()>,
 ) -> Result<bool> {
     recover_appimage_stage(image)?;
@@ -1511,7 +1611,10 @@ fn replace_appimage(
         prepare(&staged)?;
         let extract = packlift::installer::appimage_offset(image)?.is_some();
         unpack_updated_appimage(runner, &staged, &stage, extract)?;
-        let history = current_appimage_history(image, source)?;
+        let mut history = current_appimage_history(image, source)?;
+        if history.version.is_none() {
+            history.version = version.map(str::to_owned);
+        }
         if appimage_in_use(runner, image, host_app)? {
             return Ok(false);
         }
@@ -2259,6 +2362,26 @@ mod appimage_tests {
     use super::*;
 
     #[test]
+    fn direct_download_version_is_specific_to_the_source() {
+        let source = "https://example.org/test.AppImage";
+        let record = serde_json::json!({
+            "appimage_direct_version": {"source": source, "version": "etag:version-one"}
+        });
+        assert!(direct_version_matches(&record, source, "etag:version-one"));
+        assert!(!direct_version_matches(&record, source, "etag:version-two"));
+        assert!(!direct_version_matches(
+            &record,
+            "https://example.net/test.AppImage",
+            "etag:version-one"
+        ));
+        assert!(!direct_version_matches(
+            &serde_json::json!({}),
+            source,
+            "etag:version-one"
+        ));
+    }
+
+    #[test]
     fn appimage_history_copies_when_hard_links_are_unavailable() {
         let dir =
             std::env::temp_dir().join(format!("packlift-history-copy-{}", std::process::id()));
@@ -2368,6 +2491,7 @@ mod appimage_tests {
             id: "0123456789abcdef0123".into(),
             path: "/tmp/file with spaces.AppImage".into(),
             source: Some("zsync|https://example.com/app.AppImage.zsync".into()),
+            download: None,
         };
         for mode in ["--check-for-update", "--overwrite"] {
             assert_eq!(
