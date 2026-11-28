@@ -1,3 +1,4 @@
+pub mod appimage_download;
 pub mod core;
 pub mod flatpak;
 pub mod installer;
