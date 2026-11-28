@@ -544,3 +544,12 @@ This AppImage is no longer in the library.|Este AppImage não está mais na bibl
 This AppImage version is no longer available.|Esta versão do AppImage não está mais disponível.|||
 Use a separate Wine prefix|Usar um prefixo Wine separado|||
 Switching prefixes keeps files and settings in their original prefix.|Ao trocar de prefixo, os arquivos e as configurações permanecem no prefixo original.|||
+Also delete the private prefixes, including saves and settings|Apagar também os prefixos privados, incluindo saves e configurações|||
+Measuring prefix size…|Calculando o tamanho dos prefixos…|||
+Prefix size: {size}|Tamanho dos prefixos: {size}|||
+Prefix size unavailable.|Tamanho dos prefixos indisponível.|||
+Close the AppImage before updating or restoring it.|Feche o AppImage antes de atualizar ou restaurar.|||
+There is not enough free space to update this AppImage.|Não há espaço livre suficiente para atualizar este AppImage.|||
+The saved AppImage failed its integrity check.|A versão salva do AppImage falhou na verificação de integridade.|||
+This installation must keep the runtime family used by its installer.|Esta instalação precisa manter a família de runtime usada pelo instalador.|||
+The private prefix, including saves and settings, will stay on disk.|O prefixo privado, incluindo saves e configurações, ficará no disco.|||

@@ -186,7 +186,12 @@ pub(super) fn launch_settings(
     panel.append(&help);
 
     let status = home_label(tr("Loading runtimes…"), "dim-label");
-    panel.append(&status);
+    let progress = gtk::Spinner::new();
+    progress.set_visible(false);
+    let feedback = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    feedback.append(&progress);
+    feedback.append(&status);
+    panel.append(&feedback);
     let save = text_button(tr("Save"));
     save.set_halign(gtk::Align::Start);
     save.add_css_class("suggested-action");
@@ -280,6 +285,7 @@ pub(super) fn launch_settings(
     );
     let environment_buffer = environment_buffer.clone();
     let fields = panel.downgrade();
+    let progress = progress.downgrade();
     let game_id = game_id.downgrade();
     let isolated = isolated.downgrade();
     save.connect_clicked(move |button| {
@@ -310,6 +316,11 @@ pub(super) fn launch_settings(
         group.set_sensitive(false);
         label.set_text(tr("Saving launch settings…"));
         label.remove_css_class("error");
+        if let Some(progress) = progress.upgrade() {
+            progress.set_visible(true);
+            progress.start();
+        }
+        let progress = progress.clone();
         let (button, label, fields) = (button.downgrade(), status.clone(), fields.clone());
         let (id, saved) = (id.clone(), saved.clone());
         let hold = application.as_ref().and_then(glib::WeakRef::upgrade).map(|app| app.hold());
@@ -320,6 +331,10 @@ pub(super) fn launch_settings(
             }).await.unwrap_or_else(|_| {
                 Err(PackliftError::Message(tr("The operation ended unexpectedly.").into()))
             });
+            if let Some(progress) = progress.upgrade() {
+                progress.stop();
+                progress.set_visible(false);
+            }
             if let Ok(record) = &result {
                 saved(record.clone());
             }
@@ -337,6 +352,7 @@ pub(super) fn launch_settings(
                         label.set_text(match message.as_str() {
                             "Choose an existing folder for the working directory." => tr("Choose an existing folder for the working directory."),
                             "Check the quotes and characters in the launch arguments." => tr("Check the quotes and characters in the launch arguments."),
+                            "This installation must keep the runtime family used by its installer." => tr("This installation must keep the runtime family used by its installer."),
                             "Enter a Proton game ID like umu-1234 or leave the field blank." => tr("Enter a Proton game ID like umu-1234 or leave the field blank."),
                             "That Proton version is no longer available. Choose another runtime in Settings." => tr("That Proton version is no longer available. Choose another runtime in Settings."),
                             _ => &message,

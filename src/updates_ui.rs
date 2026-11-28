@@ -10,7 +10,10 @@ use std::{
 use adw::prelude::*;
 use packlift::{
     core::{PackliftError, Result},
-    installer::{managed_appimage_path, normalize_appimage_source},
+    installer::{
+        directory_file_bytes, managed_appimage_path, normalize_appimage_source,
+        recover_appimage_stage,
+    },
     system::{home_dir, host_access_available, operation, packlift_data_dir, LogHandler, Runner},
 };
 
@@ -163,7 +166,16 @@ pub(super) fn appimage_settings(
                                     .and_then(|time| glib::DateTime::from_unix_local(time).ok())
                                     .and_then(|date| date.format("%x %X").ok())
                                     .map_or_else(|| version.to_string(), |date| date.to_string());
-                                let row = adw::ActionRow::builder().title(date).build();
+                                let row_title = read_appimage_history(&path, version)
+                                    .and_then(|entry| entry.version)
+                                    .map_or_else(
+                                        || date.clone(),
+                                        |version| format!("{version} · {date}"),
+                                    );
+                                let row = adw::ActionRow::builder()
+                                    .use_markup(false)
+                                    .title(row_title)
+                                    .build();
                                 let restore = text_button(tr("Restore"));
                                 restore.set_valign(gtk::Align::Center);
                                 let (app, id, refresh) = (app.clone(), id.clone(), refresh.clone());
@@ -1178,26 +1190,131 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
                 {
                     continue;
                 }
+                let host_app = app["sandbox_only"] != true;
+                if appimage_in_use(&runner, &target.path, host_app)? {
+                    if noninteractive {
+                        runner.write("Skipping a running AppImage");
+                        continue;
+                    }
+                    return Err(close_running_appimage());
+                }
                 runner.write("Applying AppImage update");
-                replace_appimage(&runner, &target.path, |staged| {
-                    fs::copy(&target.path, staged)?;
-                    let target = AppImageUpdate {
-                        path: staged.to_owned(),
-                        ..target.clone()
-                    };
-                    runner.run(
-                        &target.command(updater, "--overwrite"),
-                        runner.sandbox,
-                        true,
-                        true,
-                    )?;
-                    Ok(())
-                })?;
-                clear_appimage_hold(&target.path)?;
+                let applied = replace_appimage(
+                    &runner,
+                    &target.path,
+                    host_app,
+                    target.source.as_deref(),
+                    |staged| {
+                        fs::copy(&target.path, staged)?;
+                        let target = AppImageUpdate {
+                            path: staged.to_owned(),
+                            ..target.clone()
+                        };
+                        runner.run(
+                            &target.command(updater, "--overwrite"),
+                            runner.sandbox,
+                            true,
+                            true,
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                if applied {
+                    clear_appimage_hold(&target.path)?;
+                } else if noninteractive {
+                    runner.write("Skipping an AppImage opened during the update");
+                } else {
+                    return Err(close_running_appimage());
+                }
             }
         }
     }
     Ok(())
+}
+
+fn close_running_appimage() -> PackliftError {
+    PackliftError::Message(tr("Close the AppImage before updating or restoring it.").into())
+}
+
+// The sandbox's /proc cannot see host-launched AppImages. Query the host
+// when it owns the process, and propagate a failed check instead of updating.
+fn appimage_in_use(runner: &Runner, image: &std::path::Path, host_app: bool) -> Result<bool> {
+    if !runner.sandbox || !host_app {
+        return Ok(appimage_running(image));
+    }
+    let image = image.canonicalize()?;
+    let payload = image.with_file_name("payload");
+    let output = runner.capture(
+        &command(&[
+            "bash",
+            "-c",
+            HOST_APPIMAGE_PROCESS_CHECK,
+            "packlift",
+            &image.to_string_lossy(),
+            &payload.to_string_lossy(),
+        ]),
+        false,
+    )?;
+    Ok(output.trim() == "running")
+}
+
+const HOST_APPIMAGE_PROCESS_CHECK: &str = r#"
+image=$1
+payload=$2
+matches() {
+    [[ $1 == "$image" || $1 == "$image (deleted)" || $1 == "$payload" || $1 == "$payload/"* ]]
+}
+for proc in /proc/[0-9]*; do
+    if [[ -O "$proc" ]]; then
+        exe=$(readlink -- "$proc/exe" 2>/dev/null)
+        if matches "$exe"; then printf running; exit 0; fi
+        if [[ -r "$proc/environ" ]]; then
+            while IFS= read -r -d '' entry; do
+                case "$entry" in
+                    APPDIR=*|APPIMAGE=*)
+                        if matches "${entry#*=}"; then printf running; exit 0; fi ;;
+                esac
+            done 2>/dev/null < "$proc/environ"
+        fi
+    fi
+done
+printf stopped
+"#;
+
+fn appimage_running(image: &std::path::Path) -> bool {
+    let image = image.canonicalize().unwrap_or_else(|_| image.to_owned());
+    let payload = image.with_file_name("payload");
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return false;
+    };
+    processes
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .as_encoded_bytes()
+                .iter()
+                .all(u8::is_ascii_digit)
+        })
+        .any(|entry| {
+            let base = entry.path();
+            let matches = |path: &std::path::Path| path == image || path.starts_with(&payload);
+            if fs::read_link(base.join("exe")).is_ok_and(|exe| matches(&exe)) {
+                return true;
+            }
+            fs::read(base.join("environ")).is_ok_and(|environment| {
+                environment.split(|byte| *byte == 0).any(|pair| {
+                    [b"APPDIR=".as_slice(), b"APPIMAGE=".as_slice()]
+                        .iter()
+                        .any(|key| {
+                            pair.strip_prefix(*key).is_some_and(|value| {
+                                use std::os::unix::ffi::OsStrExt;
+                                matches(std::path::Path::new(std::ffi::OsStr::from_bytes(value)))
+                            })
+                        })
+                })
+            })
+        })
 }
 
 const APPIMAGE_HISTORY_LIMIT: usize = 3;
@@ -1218,6 +1335,18 @@ fn restore_appimage(id: &str, version: u64, log: LogHandler) -> Result<()> {
         .ok_or_else(|| {
             PackliftError::Message(tr("This AppImage is no longer in the library.").into())
         })?;
+    let registry = packlift::system::Registry::new(&data)?;
+    let record = registry
+        .apps()?
+        .into_iter()
+        .find(|app| app["id"].as_str() == Some(id) && app["method"] == "local")
+        .ok_or_else(|| {
+            PackliftError::Message(tr("This AppImage is no longer in the library.").into())
+        })?;
+    let host_app = record["sandbox_only"] != true;
+    if appimage_in_use(&runner, &path, host_app)? {
+        return Err(close_running_appimage());
+    }
     if !appimage_versions(&path)?.contains(&version) {
         return Err(PackliftError::Message(
             tr("This AppImage version is no longer available.").into(),
@@ -1226,12 +1355,27 @@ fn restore_appimage(id: &str, version: u64, log: LogHandler) -> Result<()> {
     let source = path
         .with_file_name("versions")
         .join(format!("{version}.AppImage"));
+    if let Some(entry) = read_appimage_history(&path, version) {
+        if packlift::system::sha256(&source)? != entry.sha256 {
+            return Err(PackliftError::Message(
+                tr("The saved AppImage failed its integrity check.").into(),
+            ));
+        }
+    }
+    let current_source = record["appimage_update_source"].as_str();
     let hold = path.with_file_name("hold-appimage-version");
     let already_held = hold.exists();
     fs::write(&hold, [])?;
-    let result = replace_appimage(&runner, &path, |stage| {
+    let result = replace_appimage(&runner, &path, host_app, current_source, |stage| {
         fs::copy(source, stage)?;
         Ok(())
+    })
+    .and_then(|was_restored| {
+        if was_restored {
+            Ok(())
+        } else {
+            Err(close_running_appimage())
+        }
     });
     if result.is_err() && !already_held {
         let _ = clear_appimage_hold(&path);
@@ -1267,11 +1411,99 @@ fn appimage_versions(image: &std::path::Path) -> std::io::Result<Vec<u64>> {
     Ok(versions)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AppImageHistory {
+    version: Option<String>,
+    source: Option<String>,
+    sha256: String,
+}
+
+fn appimage_history_file(image: &std::path::Path, id: u64) -> std::path::PathBuf {
+    image.with_file_name("versions").join(format!("{id}.json"))
+}
+
+fn read_appimage_history(image: &std::path::Path, id: u64) -> Option<AppImageHistory> {
+    let file = fs::File::open(appimage_history_file(image, id)).ok()?;
+    use std::io::Read;
+    serde_json::from_reader(file.take(16 * 1024)).ok()
+}
+
+fn extracted_appimage_version(payload: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let canonical = payload.canonicalize().ok()?;
+    for directory in [payload.to_owned(), payload.join("usr/share/applications")] {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten().take(128) {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "desktop") {
+                continue;
+            }
+            let Ok(path) = path.canonicalize() else {
+                continue;
+            };
+            if !path.starts_with(&canonical) || !path.is_file() {
+                continue;
+            }
+            let Ok(file) = fs::File::open(path) else {
+                continue;
+            };
+            let mut content = String::new();
+            if file.take(64 * 1024).read_to_string(&mut content).is_err() {
+                continue;
+            }
+            if let Some(version) = content
+                .lines()
+                .find_map(|line| line.strip_prefix("X-AppImage-Version="))
+                .map(str::trim)
+                .filter(|version| {
+                    !version.is_empty()
+                        && version.len() <= 120
+                        && !version.contains(char::is_control)
+                })
+            {
+                return Some(version.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn current_appimage_history(
+    image: &std::path::Path,
+    source: Option<&str>,
+) -> Result<AppImageHistory> {
+    Ok(AppImageHistory {
+        version: extracted_appimage_version(&image.with_file_name("payload")),
+        source: source.map(str::to_owned),
+        sha256: packlift::system::sha256(image)?,
+    })
+}
+
 fn replace_appimage(
     runner: &Runner,
     image: &std::path::Path,
+    host_app: bool,
+    source: Option<&str>,
     prepare: impl FnOnce(&std::path::Path) -> Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
+    recover_appimage_stage(image)?;
+    let payload = image.with_file_name("payload");
+    let payload_bytes = if payload.is_dir() {
+        directory_file_bytes(&payload)?
+    } else {
+        0
+    };
+    let required = fs::metadata(image)?
+        .len()
+        .saturating_mul(2)
+        .saturating_add(payload_bytes);
+    if fs2::available_space(image)? < required {
+        return Err(PackliftError::Message(
+            tr("There is not enough free space to update this AppImage.").into(),
+        ));
+    }
     let stage = image.with_file_name(".packlift-update");
     fs::create_dir(&stage)?;
     let staged = stage.join("program.AppImage");
@@ -1279,8 +1511,12 @@ fn replace_appimage(
         prepare(&staged)?;
         let extract = packlift::installer::appimage_offset(image)?.is_some();
         unpack_updated_appimage(runner, &staged, &stage, extract)?;
-        commit_appimage(image, &staged, &stage)?;
-        Ok(())
+        let history = current_appimage_history(image, source)?;
+        if appimage_in_use(runner, image, host_app)? {
+            return Ok(false);
+        }
+        commit_appimage(image, &staged, &stage, &history)?;
+        Ok(true)
     })();
     // If an exceptional recovery failure left the original payload here,
     // preserve it so it can still be recovered.
@@ -1290,10 +1526,27 @@ fn replace_appimage(
     result
 }
 
+fn archive_appimage(
+    image: &std::path::Path,
+    archive: &std::path::Path,
+    temporary: &std::path::Path,
+    link: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Err(error) = link(image, archive) {
+        if archive.exists() {
+            return Err(error);
+        }
+        fs::copy(image, temporary)?;
+        fs::rename(temporary, archive)?;
+    }
+    Ok(())
+}
+
 fn commit_appimage(
     image: &std::path::Path,
     staged: &std::path::Path,
     stage: &std::path::Path,
+    entry: &AppImageHistory,
 ) -> Result<()> {
     let history = image.with_file_name("versions");
     fs::create_dir_all(&history)?;
@@ -1304,7 +1557,19 @@ fn commit_appimage(
         .as_secs();
     let version = now.max(versions.first().map_or(0, |id| id.saturating_add(1)));
     let archive = history.join(format!("{version}.AppImage"));
-    fs::hard_link(image, &archive)?;
+    let metadata = appimage_history_file(image, version);
+    let staged_metadata = stage.join("history.json");
+    fs::write(&staged_metadata, serde_json::to_vec(entry)?)?;
+    archive_appimage(
+        image,
+        &archive,
+        &stage.join("history.AppImage"),
+        |source, target| fs::hard_link(source, target),
+    )?;
+    if let Err(error) = fs::rename(staged_metadata, &metadata) {
+        let _ = fs::remove_file(&archive);
+        return Err(error.into());
+    }
     let payload = image.with_file_name("payload");
     let previous = stage.join("previous-payload");
     let replacement = stage.join("payload");
@@ -1335,10 +1600,12 @@ fn commit_appimage(
     })();
     if let Err(error) = result {
         let _ = fs::remove_file(archive);
+        let _ = fs::remove_file(metadata);
         return Err(error.into());
     }
     for old in versions.into_iter().skip(APPIMAGE_HISTORY_LIMIT - 1) {
         let _ = fs::remove_file(history.join(format!("{old}.AppImage")));
+        let _ = fs::remove_file(appimage_history_file(image, old));
     }
     Ok(())
 }
@@ -1992,6 +2259,52 @@ mod appimage_tests {
     use super::*;
 
     #[test]
+    fn appimage_history_copies_when_hard_links_are_unavailable() {
+        let dir =
+            std::env::temp_dir().join(format!("packlift-history-copy-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let image = dir.join("program.AppImage");
+        let copy = dir.join("saved.AppImage");
+        let temporary = dir.join("temporary.AppImage");
+        fs::write(&image, "old image").unwrap();
+        archive_appimage(&image, &copy, &temporary, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })
+        .unwrap();
+        fs::write(image, "new image").unwrap();
+        assert_eq!(fs::read_to_string(copy).unwrap(), "old image");
+        assert!(!temporary.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn running_extracted_appimage_is_found_by_its_environment() {
+        let dir =
+            std::env::temp_dir().join(format!("packlift-running-appimage-{}", std::process::id()));
+        fs::create_dir_all(dir.join("payload")).unwrap();
+        let image = dir.join("program.AppImage");
+        fs::write(&image, "").unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .env("APPDIR", dir.join("payload"))
+            .spawn()
+            .unwrap();
+        let running = appimage_running(&image);
+        let host_result = std::process::Command::new("bash")
+            .args(["-c", HOST_APPIMAGE_PROCESS_CHECK, "packlift"])
+            .arg(image.canonicalize().unwrap())
+            .arg(dir.join("payload").canonicalize().unwrap())
+            .output()
+            .unwrap();
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(running);
+        assert_eq!(host_result.stdout, b"running");
+        assert!(!appimage_running(&image));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn appimage_history_keeps_three_versions_and_rolls_back_on_swap_failure() {
         let dir =
             std::env::temp_dir().join(format!("packlift-image-history-{}", std::process::id()));
@@ -2008,13 +2321,26 @@ mod appimage_tests {
             let staged = stage.join("program.AppImage");
             fs::write(&staged, version.to_string()).unwrap();
             fs::write(stage.join("payload/AppRun"), version.to_string()).unwrap();
-            commit_appimage(&image, &staged, &stage).unwrap();
+            fs::write(
+                stage.join("payload/example.desktop"),
+                format!("[Desktop Entry]\nX-AppImage-Version={version}\n"),
+            )
+            .unwrap();
+            let entry = current_appimage_history(&image, Some("test-source")).unwrap();
+            commit_appimage(&image, &staged, &stage, &entry).unwrap();
             fs::remove_dir_all(stage).unwrap();
         }
         let versions = appimage_versions(&image).unwrap();
         let history = dir.join("versions");
         assert_eq!(versions.len(), 3);
         for (version, expected) in versions.iter().zip(["4", "3", "2"]) {
+            let metadata = read_appimage_history(&image, *version).unwrap();
+            assert_eq!(metadata.version.as_deref(), Some(expected));
+            assert_eq!(metadata.source.as_deref(), Some("test-source"));
+            assert_eq!(
+                metadata.sha256,
+                packlift::system::sha256(&history.join(format!("{version}.AppImage"))).unwrap()
+            );
             assert_eq!(
                 fs::read_to_string(history.join(format!("{version}.AppImage"))).unwrap(),
                 expected
@@ -2023,7 +2349,13 @@ mod appimage_tests {
         let stage = dir.join("stage");
         fs::create_dir_all(stage.join("payload")).unwrap();
         fs::write(stage.join("payload/AppRun"), "replacement").unwrap();
-        assert!(commit_appimage(&image, &stage.join("missing.AppImage"), &stage).is_err());
+        assert!(commit_appimage(
+            &image,
+            &stage.join("missing.AppImage"),
+            &stage,
+            &current_appimage_history(&image, None).unwrap()
+        )
+        .is_err());
         assert_eq!(fs::read_to_string(&image).unwrap(), "5");
         assert_eq!(fs::read_to_string(payload.join("AppRun")).unwrap(), "5");
         assert_eq!(appimage_versions(&image).unwrap(), versions);

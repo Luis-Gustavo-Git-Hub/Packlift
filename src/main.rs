@@ -199,6 +199,11 @@ fn main() -> glib::ExitCode {
     app.add_action(&open_flatpak);
     if !background_updates {
         app.connect_startup(search_provider::register);
+        app.connect_startup(|_| {
+            glib::MainContext::default().spawn_local(async {
+                let _ = gio::spawn_blocking(|| installer()?.recover_appimage_updates()).await;
+            });
+        });
     }
     app.connect_activate(move |app| {
         if background_updates {
@@ -941,6 +946,10 @@ fn library_actions(
             tr("You are removing this installation ({scope}).")
                 .replace("{scope}", &flatpak_scope_label(&record)),
         ),
+        (_, "wine") if record["private_setup_prefix"] == true => (
+            tr("Remove from Packlift"),
+            tr("The private prefix, including saves and settings, will stay on disk.").into(),
+        ),
         (_, "wine") => (
             tr("Remove from Packlift"),
             tr("This removes the program's library entry, shortcut and managed installation files.").into(),
@@ -970,13 +979,63 @@ fn library_actions(
             remove,
             true,
         );
-        let delete_data = (record["method"] == "flatpak").then(|| {
+        let delete_data = if record["method"] == "flatpak" {
             let (row, check) = flatpak_delete_data_option();
             if let Ok(area) = dialog.message_area().downcast::<gtk::Box>() {
                 area.append(&row);
             }
-            check
-        });
+            Some(check)
+        } else if record["method"] == "wine" && record["game_shortcut"] == true {
+            let data = packlift_data_dir();
+            let directory = record["id"]
+                .as_str()
+                .filter(|id| id.len() == 20 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .map(|id| data.join("games").join(id));
+            directory
+                .filter(|directory| {
+                    directory.join("wine").is_dir() || directory.join("proton").is_dir()
+                })
+                .map(|directory| {
+                    let label =
+                        tr("Also delete the private prefixes, including saves and settings");
+                    let check = gtk::CheckButton::new();
+                    let text = home_label(label, "");
+                    check.set_child(Some(&text));
+                    check.update_property(&[gtk::accessible::Property::Label(label)]);
+                    if let Ok(area) = dialog.message_area().downcast::<gtk::Box>() {
+                        area.append(&check);
+                        let size = home_label(tr("Measuring prefix size…"), "dim-label");
+                        area.append(&size);
+                        let size = size.downgrade();
+                        glib::MainContext::default().spawn_local(async move {
+                            let result = gio::spawn_blocking(move || {
+                                ["wine", "proton"]
+                                    .into_iter()
+                                    .filter(|name| directory.join(name).exists())
+                                    .try_fold(0u64, |total, name| {
+                                        packlift::installer::directory_file_bytes(
+                                            &directory.join(name),
+                                        )
+                                        .map(|bytes| total.saturating_add(bytes))
+                                    })
+                            })
+                            .await;
+                            if let Some(size) = size.upgrade() {
+                                match result {
+                                    Ok(Ok(bytes)) => size.set_text(
+                                        &tr("Prefix size: {size}")
+                                            .replace("{size}", &human_size(bytes)),
+                                    ),
+                                    _ => size.set_text(tr("Prefix size unavailable.")),
+                                }
+                            }
+                        });
+                    }
+                    check
+                })
+        } else {
+            None
+        };
         let parent = window.downgrade();
         dialog.connect_response(move |dialog, response| {
             dialog.close();
@@ -1000,7 +1059,9 @@ fn library_actions(
                 ),
                 move |logger| {
                     let manager = installer_with_output(logger)?;
-                    if delete_data {
+                    if record["method"] == "wine" && record["game_shortcut"] == true {
+                        manager.uninstall_game_with_prefix(&record, delete_data)?;
+                    } else if delete_data {
                         manager.uninstall_removing_data(&record)?;
                     } else {
                         manager.uninstall(&record)?;
@@ -2124,7 +2185,8 @@ fn choose_installed_executable(
     body.append(&home_label(tr("Windows installer finished"), "title-2"));
     body.append(&home_label(tr("Packlift could not identify a single program to open. Select the game's .exe from the folder where it was installed."), "dim-label"));
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    actions.append(&prefix_folder_button(window, &runtime));
+    let drive = packlift::installer::pending_setup_drive(&packlift_data_dir(), &package, &runtime);
+    actions.append(&prefix_path_button(window, drive.clone()));
     let choose = text_button(tr("Choose .exe…"));
     choose.add_css_class("suggested-action");
     actions.append(&choose);
@@ -2137,7 +2199,9 @@ fn choose_installed_executable(
         let dialog = gtk::FileDialog::builder()
             .title(tr("Choose the installed executable"))
             .build();
-        if let Some(folder) = package.path.parent() {
+        if drive.is_dir() {
+            dialog.set_initial_folder(Some(&gio::File::for_path(&drive)));
+        } else if let Some(folder) = package.path.parent() {
             dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
         }
         let app = app.clone();
@@ -2258,15 +2322,8 @@ fn show_success(app: &adw::Application, window: &adw::ApplicationWindow, record:
     if record["method"].as_str() == Some("wine") {
         let data = packlift_data_dir();
         let runtime = record["runtime"].as_str().unwrap_or_default();
-        if let Some(prefix) = packlift::installer::game_prefix_directory(&data, record) {
-            let button = text_button(tr("Open prefix folder"));
-            let parent = window.downgrade();
-            button.connect_clicked(move |_| {
-                if let Some(window) = parent.upgrade() {
-                    show_prefix_path(&window, &prefix);
-                }
-            });
-            actions.append(&button);
+        if let Some(prefix) = packlift::installer::registered_windows_prefix(&data, record) {
+            actions.append(&prefix_path_button(window, prefix));
         } else {
             actions.append(&prefix_folder_button(window, runtime));
         }
@@ -2293,20 +2350,18 @@ fn show_success(app: &adw::Application, window: &adw::ApplicationWindow, record:
 }
 
 fn prefix_folder_button(window: &adw::ApplicationWindow, runtime: &str) -> gtk::Button {
+    prefix_path_button(window, windows_prefix_drive(&packlift_data_dir(), runtime))
+}
+
+fn prefix_path_button(window: &adw::ApplicationWindow, path: std::path::PathBuf) -> gtk::Button {
     let button = text_button(tr("Open prefix folder"));
     let parent = window.downgrade();
-    let runtime = runtime.to_owned();
     button.connect_clicked(move |_| {
         if let Some(window) = parent.upgrade() {
-            open_prefix_folder(&window, &runtime);
+            show_prefix_path(&window, &path);
         }
     });
     button
-}
-
-fn open_prefix_folder(window: &adw::ApplicationWindow, runtime: &str) {
-    let drive = windows_prefix_drive(&packlift_data_dir(), runtime);
-    show_prefix_path(window, &drive);
 }
 
 fn show_prefix_path(window: &adw::ApplicationWindow, path: &Path) {
