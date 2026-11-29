@@ -895,8 +895,14 @@ mod tests {
 
             assert_eq!(running.stage.text(), tr("Downloading system update"));
             assert!(running.measurement.is_visible());
-            assert!(running.measurement.text().contains("1.2 GB"));
-            assert!(running.measurement.text().contains("2.4 GB"));
+            assert!(running
+                .measurement
+                .text()
+                .contains(&glib::format_size(1_200_000_000)));
+            assert!(running
+                .measurement
+                .text()
+                .contains(&glib::format_size(2_400_000_000)));
             assert!(running.measurement.text().contains("50%"));
         });
     }
