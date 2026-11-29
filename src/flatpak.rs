@@ -32,7 +32,7 @@ fn find_pending_updates(
     for scope in ["--user", "--system"] {
         let query =
             |verb: &str, columns: &str| ["flatpak", verb, scope, columns].map(str::to_owned);
-        let installed = capture(&query("list", "--columns=origin,ref"));
+        let installed = capture(&query("list", "--columns=origin,ref,active:full,options"));
         let (installed, enabled) = match installed {
             Ok(installed) if installed.trim().is_empty() => {
                 checked_scopes += 1;
@@ -52,15 +52,22 @@ fn find_pending_updates(
         };
         checked_scopes += 1;
         let enabled: BTreeSet<_> = enabled.lines().map(str::trim).collect();
-        let mut origins = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let mut origins = BTreeMap::<&str, BTreeMap<&str, (&str, &str)>>::new();
         for line in installed.lines() {
-            let mut columns = line.split_whitespace();
+            let mut columns = line.splitn(4, '\t').map(str::trim);
             if let (Some(origin), Some(reference)) = (columns.next(), columns.next()) {
                 if enabled.contains(origin) {
+                    let active = columns.next().unwrap_or_default();
+                    let alt_id = columns
+                        .next()
+                        .unwrap_or_default()
+                        .split(',')
+                        .find_map(|option| option.trim().strip_prefix("alt-id="))
+                        .unwrap_or_default();
                     origins
                         .entry(origin)
                         .or_default()
-                        .insert(ref_without_kind(reference));
+                        .insert(ref_without_kind(reference), (active, alt_id));
                 }
             }
         }
@@ -70,7 +77,7 @@ fn find_pending_updates(
                 "remote-ls",
                 scope,
                 "--updates",
-                "--columns=ref",
+                "--columns=ref,commit",
                 "--",
                 origin,
             ]
@@ -78,12 +85,22 @@ fn find_pending_updates(
             match capture(&args) {
                 Ok(output) => {
                     let pending: BTreeSet<_> = output
-                        .split_whitespace()
-                        .filter(|reference| refs.contains(ref_without_kind(reference)))
-                        .filter(|reference| {
-                            reference.starts_with("app/") || reference.starts_with("runtime/")
+                        .lines()
+                        .filter_map(|line| {
+                            let mut columns = line.split_whitespace();
+                            let reference = columns.next()?;
+                            let (active, alt_id) = refs.get(ref_without_kind(reference))?;
+                            if !reference.starts_with("app/") && !reference.starts_with("runtime/")
+                            {
+                                return None;
+                            }
+                            // Older Flatpak versions report current OCI refs as
+                            // updates by comparing the image digest to the OSTree commit.
+                            let already_installed = columns.next().is_some_and(|remote| {
+                                commit_matches(active, remote) || commit_matches(alt_id, remote)
+                            });
+                            (!already_installed).then(|| reference.to_owned())
                         })
-                        .map(str::to_owned)
                         .collect();
                     if !pending.is_empty() {
                         result.groups.push(UpdateGroup {
@@ -101,6 +118,20 @@ fn find_pending_updates(
         return Err(PackliftError::Message(result.failed_remotes.join("\n")));
     }
     Ok(result)
+}
+
+fn commit_matches(local: &str, remote: &str) -> bool {
+    // The CLI abbreviates the remote commit and the installed alt-id to
+    // 12 hex digits, even with the full display width requested.
+    let (short, long) = if local.len() <= remote.len() {
+        (local, remote)
+    } else {
+        (remote, local)
+    };
+    short.len() >= 12
+        && short.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && long.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && long.starts_with(short)
 }
 
 fn ref_without_kind(reference: &str) -> &str {
@@ -426,6 +457,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ignores_current_oci_images_falsely_reported_as_pending() {
+        let pending = find_pending_updates(|args| {
+            let words: Vec<_> = args.iter().map(String::as_str).collect();
+            match words.as_slice() {
+                ["flatpak", "list", "--user", ..] => Ok(String::new()),
+                ["flatpak", "list", "--system", "--columns=origin,ref,active:full,options"] => Ok(concat!(
+                    "fedora\torg.gnome.Calculator/x86_64/stable\t123456789abcdef0\tsystem,alt-id=a1b2c3d4e5f6,current\n",
+                    "fedora\torg.fedoraproject.Platform/x86_64/f45\t123456789abcdef0\tsystem,alt-id=1234abcd5678\n",
+                    "fedora\torg.gnome.Papers/x86_64/stable\t123456789abcdef0\tsystem,current\n",
+                ).into()),
+                ["flatpak", "remotes", "--system", "--columns=name"] => Ok("fedora\n".into()),
+                ["flatpak", "remote-ls", "--system", "--updates", "--columns=ref,commit", "--", "fedora"] => Ok(concat!(
+                    "app/org.gnome.Calculator/x86_64/stable\ta1b2c3d4e5f6\n",
+                    "runtime/org.fedoraproject.Platform/x86_64/f45\t1234abcd5679\n",
+                    "app/org.gnome.Papers/x86_64/stable\t123456789abc\n",
+                ).into()),
+                _ => panic!("unexpected query: {args:?}"),
+            }
+        }).unwrap();
+        assert!(pending.failed_remotes.is_empty());
+        assert_eq!(pending.groups.len(), 1);
+        assert_eq!(
+            pending.groups[0].refs,
+            ["runtime/org.fedoraproject.Platform/x86_64/f45"]
+        );
+    }
+
+    #[test]
     fn finds_updates_for_enabled_remotes_even_if_another_fails() {
         let broken = || Err(PackliftError::Message("unreachable".into()));
         let updates = find_pending_updates(|args| {
@@ -439,12 +498,12 @@ mod tests {
                 ["flatpak", "list", "--system", ..] => Ok("flathub\torg.example.System/x86_64/24.08\n".into()),
                 ["flatpak", "remotes", "--user", "--columns=name"] => Ok("offline\nflathub\n".into()),
                 ["flatpak", "remotes", "--system", "--columns=name"] => Ok("flathub\n".into()),
-                ["flatpak", "remote-ls", "--user", "--updates", "--columns=ref", "--", "offline"] => broken(),
-                ["flatpak", "remote-ls", "--user", "--updates", "--columns=ref", "--", "flathub"] => Ok(concat!(
+                ["flatpak", "remote-ls", "--user", "--updates", "--columns=ref,commit", "--", "offline"] => broken(),
+                ["flatpak", "remote-ls", "--user", "--updates", "--columns=ref,commit", "--", "flathub"] => Ok(concat!(
                     "app/org.example.User/x86_64/stable\n",
                     "app/org.example.Unrelated/x86_64/stable\n",
                 ).into()),
-                ["flatpak", "remote-ls", "--system", "--updates", "--columns=ref", "--", "flathub"] => Ok("runtime/org.example.System/x86_64/24.08\n".into()),
+                ["flatpak", "remote-ls", "--system", "--updates", "--columns=ref,commit", "--", "flathub"] => Ok("runtime/org.example.System/x86_64/24.08\n".into()),
                 _ => panic!("unexpected query: {args:?}"),
             }
         }).unwrap();
