@@ -1344,6 +1344,19 @@ mod discovery_preview_tests {
     }
 
     #[test]
+    fn collection_more_button_only_appears_when_more_results_exist() {
+        crate::with_gtk_test(|| {
+            let more = gtk::Button::with_label(tr("More"));
+
+            set_collection_more_visible(true, &more);
+            assert!(more.is_visible());
+
+            set_collection_more_visible(false, &more);
+            assert!(!more.is_visible());
+        });
+    }
+
+    #[test]
     fn category_failures_schedule_an_automatic_retry() {
         crate::with_gtk_test(|| {
             let button = gtk::Button::new();
@@ -1940,6 +1953,10 @@ fn show_collection(
     next_loading.append(&home_label(tr("Loading more apps…"), "dim-label"));
     next_loading.set_visible(false);
     section.append(&next_loading);
+    let more = text_button(tr("More"));
+    more.set_halign(gtk::Align::Center);
+    more.set_visible(false);
+    section.append(&more);
     let status = home_label("", "dim-label");
     status.set_visible(false);
     section.append(&status);
@@ -1965,12 +1982,13 @@ fn show_collection(
     let busy = Rc::new(Cell::new(false));
     let failed_page = Rc::new(Cell::new(None));
     let load = Rc::new({
-        let (tiles, status, retry, loading, next_loading) = (
+        let (tiles, status, retry, loading, next_loading, more) = (
             tiles.downgrade(),
             status.downgrade(),
             retry.downgrade(),
             loading.downgrade(),
             next_loading.downgrade(),
+            more.downgrade(),
         );
         let window = window.downgrade();
         let remote = remote.clone();
@@ -1985,17 +2003,27 @@ fn show_collection(
             if number > 1 && !has_next.get() {
                 return;
             }
-            let (Some(tiles), Some(status), Some(retry), Some(loading), Some(next_loading)) = (
+            let (
+                Some(tiles),
+                Some(status),
+                Some(retry),
+                Some(loading),
+                Some(next_loading),
+                Some(more),
+            ) = (
                 tiles.upgrade(),
                 status.upgrade(),
                 retry.upgrade(),
                 loading.upgrade(),
                 next_loading.upgrade(),
-            ) else {
+                more.upgrade(),
+            )
+            else {
                 return;
             };
             busy.set(true);
             failed_page.set(None);
+            more.set_visible(false);
             set_collection_load_state(
                 if number == 1 {
                     CollectionLoadState::LoadingFirstPage
@@ -2025,6 +2053,7 @@ fn show_collection(
                         Ok(result) => {
                             page.set(number);
                             has_next.set(result.has_next);
+                            let show_more = result.has_next;
                             if number == 1 {
                                 tiles.remove_all();
                                 tiles.set_visible(true);
@@ -2044,6 +2073,7 @@ fn show_collection(
                                 &status,
                                 &retry,
                             );
+                            set_collection_more_visible(show_more, &more);
                         }
                         Err(error) => {
                             set_collection_load_state(
@@ -2074,16 +2104,10 @@ fn show_collection(
             retry_load(number);
         }
     });
-    let vadjustment = scroll.vadjustment();
     let load_more = load.clone();
-    let page_for_scroll = page.clone();
-    vadjustment.connect_value_changed(move |adj| {
-        if failed_page.get().is_none()
-            && adj.upper() > adj.page_size()
-            && adj.value() + adj.page_size() >= adj.upper() - 240.0
-        {
-            load_more(page_for_scroll.get() + 1);
-        }
+    let page_for_button = page.clone();
+    more.connect_clicked(move |_| {
+        load_more(page_for_button.get() + 1);
     });
     window.set_widget_name("packlift-store-collection");
     window.set_title(Some(title));
@@ -2113,6 +2137,10 @@ fn set_collection_load_state(
     if matches!(state, CollectionLoadState::Empty) {
         status.set_text(tr("No apps match this search."));
     }
+}
+
+fn set_collection_more_visible(has_more: bool, more: &gtk::Button) {
+    more.set_visible(has_more);
 }
 
 fn schedule_category_retry(button: &gtk::Button) {
