@@ -19,6 +19,7 @@ use crate::{
 };
 
 const FLATPAK_WINE: &str = "org.winehq.Wine//wow64-25.08";
+const DEFAULT_PROTON: &str = "GE-Proton";
 type RpmHeaderIndex = HashMap<u32, (u32, u32, u32)>;
 type SystemLauncher = (String, Vec<String>, String, bool, String);
 
@@ -131,14 +132,23 @@ impl Installer {
 
     pub fn preferences(&self) -> (String, String) {
         let path = self.data.join("preferences.json");
+        let default_runtime = if cfg!(target_arch = "x86_64") {
+            "proton"
+        } else {
+            "wine"
+        };
         let Ok(value) = fs::read_to_string(path) else {
-            return ("wine".into(), String::new());
+            return (default_runtime.into(), String::new());
         };
         let Ok(value) = serde_json::from_str::<Value>(&value) else {
-            return ("wine".into(), String::new());
+            return (default_runtime.into(), String::new());
         };
         (
-            value["runtime"].as_str().unwrap_or("wine").into(),
+            value["runtime"]
+                .as_str()
+                .filter(|runtime| matches!(*runtime, "wine" | "proton"))
+                .unwrap_or(default_runtime)
+                .into(),
             value["appimage_directory"]
                 .as_str()
                 .unwrap_or_default()
@@ -1982,10 +1992,48 @@ fi"#
         }
     }
 
+    pub fn repair_local_menu_shortcut(&self, id: &str) -> Result<()> {
+        if !host_access_available() {
+            return Err(PackliftError::HostAccessRequired);
+        }
+        let _operation = operation(&self.data)?;
+        let mut app = self
+            .registry
+            .apps()?
+            .into_iter()
+            .find(|app| {
+                app["id"].as_str() == Some(id)
+                    && app["method"] == "local"
+                    && app["sandbox_only"] != true
+            })
+            .ok_or_else(|| PackliftError::Message("The local application was not found.".into()))?;
+        if self.local_menu_path(&app).is_none() {
+            return Err(PackliftError::Message(
+                "Packlift could not find its shortcut in the applications menu.".into(),
+            ));
+        }
+        if !is_host_appimage(&app) {
+            self.refresh_local_linux_icon(&mut app)?;
+        }
+        self.sync_app_menu_entry(&mut app)?;
+        let repaired = app["exports"][0]["desktop"].as_str().map(Path::new);
+        if repaired.and_then(desktop_icon_name).is_none_or(|icon| {
+            let icon = Path::new(&icon);
+            !icon.is_absolute() || !icon.is_file()
+        }) {
+            return Err(PackliftError::Message(
+                "The menu icon could not be saved.".into(),
+            ));
+        }
+        self.registry.save(&app)
+    }
+
     fn sync_app_menu_entry(&self, app: &mut Value) -> Result<()> {
         let windows = app["method"] == "wine";
+        let proton = windows && app["runtime"] == "proton";
         let local = app["method"] == "local";
         let appimage = is_host_appimage(app);
+        let local_desktop = local.then(|| self.local_menu_path(app)).flatten();
         let Some(identifier) = app["id"].as_str().map(str::to_owned) else {
             return Ok(());
         };
@@ -1996,7 +2044,11 @@ fi"#
             return Ok(());
         };
         let (Some(desktop), Some(name), Some(arguments)) = (
-            entry["desktop"].as_str().map(PathBuf::from),
+            if local {
+                local_desktop
+            } else {
+                entry["desktop"].as_str().map(PathBuf::from)
+            },
             entry["name"].as_str().map(str::to_owned),
             entry["argv"].as_array(),
         ) else {
@@ -2015,6 +2067,9 @@ fi"#
             .map(str::to_owned)
             .collect::<Vec<_>>();
         if windows {
+            if proton && apply_default_proton(&mut argv) {
+                entry["argv"] = json!(argv);
+            }
             argv = windows_desktop_command(&argv);
             let window_id = entry["wine_args"][0]
                 .as_str()
@@ -2060,9 +2115,10 @@ fi"#
             }
         } else if local {
             match self.export_linux_menu_icon(&identifier, Path::new(&source_icon)) {
-                Ok(Some((name, path))) => {
+                Ok(Some(path)) => {
+                    let file = path.to_string_lossy().into_owned();
                     artwork = Some(path);
-                    name
+                    file
                 }
                 Ok(None) => source_icon,
                 Err(error) => {
@@ -2118,16 +2174,27 @@ fi"#
         Ok(())
     }
 
-    fn export_linux_menu_icon(&self, id: &str, source: &Path) -> Result<Option<(String, PathBuf)>> {
-        let Some(extension @ ("svg" | "png" | "xpm")) =
-            source.extension().and_then(|value| value.to_str())
-        else {
-            return Ok(None);
-        };
+    fn export_linux_menu_icon(&self, id: &str, source: &Path) -> Result<Option<PathBuf>> {
         if !crate::system::valid_menu_icon_id(id) || !source.is_file() {
             return Ok(None);
         }
-        let bytes = fs::read(source)?;
+        let Some(extension) = source.extension().and_then(|value| value.to_str()) else {
+            return Ok(None);
+        };
+        #[cfg(feature = "gui")]
+        let png = (extension != "png")
+            .then(|| gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(source, 256, 256, true).ok())
+            .flatten()
+            .and_then(|image| image.save_to_bufferv("png", &[]).ok());
+        #[cfg(not(feature = "gui"))]
+        let png: Option<Vec<u8>> = None;
+        let (extension, bytes) = if let Some(png) = png {
+            ("png", png)
+        } else if matches!(extension, "svg" | "png" | "xpm") {
+            (extension, fs::read(source)?)
+        } else {
+            return Ok(None);
+        };
         let digest = sha256_bytes(&bytes)?;
         let name = format!("{APP_ID}.{id}-{}", &digest[..16]);
         let root = crate::system::linux_menu_icon_root(&self.applications);
@@ -2148,7 +2215,43 @@ fi"#
                 let _ = theme.set_modified(std::time::SystemTime::now());
             }
         }
-        Ok(Some((name, path)))
+        Ok(Some(path))
+    }
+
+    fn local_menu_path(&self, app: &Value) -> Option<PathBuf> {
+        let id = app["id"]
+            .as_str()
+            .filter(|id| crate::system::valid_menu_icon_id(id))?;
+        let recorded = app["exports"][0]["desktop"].as_str().map(Path::new);
+        if let Some(path) = recorded {
+            let filename = path.file_name()?.to_str()?;
+            let candidate = self.applications.join(filename);
+            if self.owns_menu_path(path)
+                || (filename.contains(&format!(".{id}."))
+                    && fs::read_to_string(&candidate).is_ok_and(|contents| {
+                        contents
+                            .lines()
+                            .any(|line| line == "X-Flatapk-Managed=true")
+                    }))
+            {
+                return Some(candidate);
+            }
+        }
+        let current = self.applications.join(format!("{APP_ID}.{id}.0.desktop"));
+        match fs::symlink_metadata(&current) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(current),
+            Ok(metadata)
+                if metadata.is_file()
+                    && fs::read_to_string(&current).is_ok_and(|contents| {
+                        contents
+                            .lines()
+                            .any(|line| line == "X-Flatapk-Managed=true")
+                    }) =>
+            {
+                Some(current)
+            }
+            _ => None,
+        }
     }
 
     fn owns_menu_path(&self, desktop: &Path) -> bool {
@@ -2161,6 +2264,9 @@ fi"#
     }
 
     fn refresh_local_linux_icon(&self, app: &mut Value) -> Result<()> {
+        if self.local_menu_path(app).is_none() {
+            return Ok(());
+        }
         let Some(identifier) = app["id"].as_str().map(str::to_owned) else {
             return Ok(());
         };
@@ -2175,13 +2281,6 @@ fi"#
         else {
             return Ok(());
         };
-        let Some(desktop) = entry["desktop"].as_str().map(PathBuf::from) else {
-            return Ok(());
-        };
-        if !self.owns_menu_path(&desktop) {
-            return Ok(());
-        }
-
         let executable = entry["argv"]
             .as_array()
             .into_iter()
@@ -2574,11 +2673,14 @@ fi"#
             .ok_or_else(|| {
                 PackliftError::Message("No launch command is registered for this program.".into())
             })?;
-        let command: Vec<String> = argv
+        let mut command: Vec<String> = argv
             .iter()
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
+        if app["method"] == "wine" && app["runtime"] == "proton" {
+            apply_default_proton(&mut command);
+        }
         if app["sandbox_only"].as_bool() == Some(true) {
             self.runner.start_in_sandbox(&command)
         } else if !host_access_available() {
@@ -3221,6 +3323,49 @@ fn windows_desktop_command(argv: &[String]) -> Vec<String> {
     result
 }
 
+fn apply_default_proton(argv: &mut Vec<String>) -> bool {
+    let (start, prefix) = match argv.as_slice() {
+        [spawn, host, directory, ..]
+            if spawn == "flatpak-spawn"
+                && host == "--host"
+                && directory.starts_with("--directory=") =>
+        {
+            (3, "--env=")
+        }
+        [env, flag, _, ..] if env == "env" && flag == "-C" => (3, ""),
+        [env, ..] if env == "env" => (1, ""),
+        _ => return false,
+    };
+    let env = &argv[start..];
+    let count = env
+        .iter()
+        .take_while(|arg| {
+            if prefix.is_empty() {
+                arg.split_once('=')
+                    .is_some_and(|(key, _)| !key.contains('/'))
+            } else {
+                arg.starts_with(prefix)
+            }
+        })
+        .count();
+    let Some(command) = env.get(count) else {
+        return false;
+    };
+    if Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        != Some("umu-run")
+    {
+        return false;
+    }
+    let proton_path = format!("{prefix}PROTONPATH=");
+    if env[..count].iter().any(|arg| arg.starts_with(&proton_path)) {
+        return false;
+    }
+    argv.insert(start + count, format!("{proton_path}{DEFAULT_PROTON}"));
+    true
+}
+
 /// Restore the previous extracted files if the image swap never finished.
 pub fn recover_appimage_stage(image: &Path) -> Result<()> {
     let stage = image.with_file_name(".packlift-update");
@@ -3527,9 +3672,12 @@ impl Wine {
                 "GAMEID",
                 self.game_id.as_deref().unwrap_or("umu-default").into(),
             ));
-            if let Some(path) = &self.proton_path {
-                values.push(("PROTONPATH", path.to_string_lossy().into_owned()));
-            }
+            let proton = self
+                .proton_path
+                .as_deref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| DEFAULT_PROTON.into());
+            values.push(("PROTONPATH", proton));
             values.push((
                 "UMU_FOLDERS_PATH",
                 self.runner.data.to_string_lossy().to_string(),
@@ -6014,6 +6162,16 @@ mod tests {
             Some(temp.join("applications")),
         )
         .unwrap();
+        assert_eq!(
+            installer.preferences().0,
+            if cfg!(target_arch = "x86_64") {
+                "proton"
+            } else {
+                "wine"
+            }
+        );
+        installer.save_preferences("wine", "").unwrap();
+        assert_eq!(installer.preferences().0, "wine");
         installer
             .save_preferences("proton", &folder.to_string_lossy())
             .unwrap();
@@ -6299,6 +6457,47 @@ mod tests {
     }
 
     #[test]
+    fn automatic_proton_uses_the_latest_ge_channel_for_installers_and_existing_shortcuts() {
+        use super::{apply_default_proton, Runner, Wine};
+        use std::sync::Arc;
+
+        let runner = Runner::new(
+            Some(std::env::temp_dir().join("packlift-runtime-command-test")),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        for sandbox in [false, true] {
+            let mut simulated = runner.clone();
+            simulated.sandbox = sandbox;
+            let wine = Wine::new(
+                simulated,
+                "proton".into(),
+                &runner.data,
+                &runner.data,
+                "x86_64",
+            );
+            let key = if sandbox {
+                "--env=PROTONPATH="
+            } else {
+                "PROTONPATH="
+            };
+            let ge = format!("{key}GE-Proton");
+            let current = wine.command("wineboot.exe", &["--init".into()], None);
+            assert!(current.contains(&ge));
+            let mut previous: Vec<_> = current.iter().filter(|arg| *arg != &ge).cloned().collect();
+            assert!(apply_default_proton(&mut previous));
+            assert!(previous.contains(&ge));
+            assert!(!apply_default_proton(&mut previous));
+            for arg in &mut previous {
+                if *arg == ge {
+                    *arg = format!("{key}/home/user/GE-Proton9");
+                }
+            }
+            assert!(!apply_default_proton(&mut previous));
+        }
+    }
+
+    #[test]
     fn selected_proton_version_reaches_the_host_shortcut() {
         use super::{Path, PathBuf, Runner, Wine};
         use std::sync::Arc;
@@ -6575,12 +6774,12 @@ mod tests {
         let shortcut =
             fs::read_to_string(record["exports"][0]["desktop"].as_str().unwrap()).unwrap();
         let menu_icon = Path::new(record["exports"][0]["linux_menu_icon"].as_str().unwrap());
-        assert!(menu_icon.starts_with(root.join("icons/hicolor/scalable/apps")));
+        assert!(menu_icon.starts_with(root.join("icons/hicolor")));
+        assert!(shortcut.contains(&format!("Icon={}\n", menu_icon.display())));
+        #[cfg(feature = "gui")]
+        assert_eq!(menu_icon.extension().unwrap(), "png");
+        #[cfg(not(feature = "gui"))]
         assert_eq!(fs::read(menu_icon).unwrap(), fs::read(icon).unwrap());
-        assert!(shortcut.contains(&format!(
-            "Icon={}\n",
-            menu_icon.file_stem().unwrap().to_str().unwrap()
-        )));
         assert!(applications.exists());
         assert_eq!(installer.registry.apps().unwrap().len(), 1);
         installer.uninstall(&record).unwrap();
@@ -6654,7 +6853,6 @@ mod tests {
     fn startup_replaces_old_generic_linux_menu_icons() {
         use super::{fs, json, Installer};
         use crate::system::export_desktop;
-        use std::os::unix::fs::symlink;
         use std::path::Path;
         use std::sync::Arc;
 
@@ -6671,9 +6869,8 @@ mod tests {
         fs::create_dir_all(&source_directory).unwrap();
         fs::create_dir_all(&applications).unwrap();
         let previous_applications_path = root.join("previous-applications-path");
-        symlink(&applications, &previous_applications_path).unwrap();
         let source = source_directory.join("totk");
-        let source_icon = source_directory.join("assets/icons/org.example.Totk.svg");
+        let source_icon = source_directory.join("assets/icons/org.example.Totk.png");
         fs::write(&source, b"\x7fELF").unwrap();
         fs::write(
             source_directory.join("totk.desktop"),
@@ -6689,7 +6886,7 @@ mod tests {
         .unwrap();
         let directory = installer.data.join("installed/totk");
         fs::create_dir_all(&directory).unwrap();
-        let desktop = previous_applications_path.join("io.github.packlift.totk.desktop");
+        let desktop = applications.join("io.github.packlift.totk.desktop");
         let argv = vec![
             "env".into(),
             "-C".into(),
@@ -6710,7 +6907,7 @@ mod tests {
             .save(&json!({
                 "id":"totk", "method":"local", "name":"TOTK",
                 "source":source, "directory":directory,
-                "exports":[{"desktop":desktop,"name":"TOTK",
+                "exports":[{"desktop":previous_applications_path.join(desktop.file_name().unwrap()),"name":"TOTK",
                     "icon":"application-x-executable","argv":argv,"terminal":false}],
             }))
             .unwrap();
@@ -6732,27 +6929,43 @@ mod tests {
             crate::fallback_icons::icon_svg("totk")
         );
         let fallback_menu = Path::new(repaired["exports"][0]["linux_menu_icon"].as_str().unwrap());
-        let fallback_name = fallback_menu.file_stem().unwrap().to_str().unwrap();
         assert_eq!(
             super::desktop_icon_name(&desktop).as_deref(),
-            Some(fallback_name)
+            fallback_menu.to_str()
         );
+        #[cfg(feature = "gui")]
+        {
+            use gio::prelude::*;
+            let menu_entry = gio::DesktopAppInfo::from_filename(&desktop).unwrap();
+            let icon = menu_entry
+                .icon()
+                .unwrap()
+                .downcast::<gio::FileIcon>()
+                .unwrap();
+            assert_eq!(icon.file().path().as_deref(), Some(fallback_menu));
+            let image = gtk::gdk_pixbuf::Pixbuf::from_file(fallback_menu).unwrap();
+            assert_eq!((image.width(), image.height()), (256, 256));
+        }
+        #[cfg(not(feature = "gui"))]
         assert_eq!(
             fs::read(fallback_menu).unwrap(),
             fs::read(fallback).unwrap()
         );
 
         fs::create_dir_all(source_icon.parent().unwrap()).unwrap();
-        fs::write(&source_icon, "<svg/>").unwrap();
-        installer.refresh_application_menu_entries();
+        let artwork_bytes = include_bytes!("../data/io.github.luis_gustavo_git_hub.Packlift.png");
+        fs::write(&source_icon, artwork_bytes).unwrap();
+        installer.repair_local_menu_shortcut("totk").unwrap();
         let repaired = &installer.registry.apps().unwrap()[0];
         let icon = repaired["exports"][0]["icon"].as_str().unwrap();
-        assert_eq!(fs::read(icon).unwrap(), b"<svg/>");
+        assert_eq!(fs::read(icon).unwrap(), artwork_bytes);
         let artwork = Path::new(repaired["exports"][0]["linux_menu_icon"].as_str().unwrap());
-        assert_eq!(fs::read(artwork).unwrap(), b"<svg/>");
-        let name = artwork.file_stem().unwrap().to_str().unwrap();
-        assert_eq!(super::desktop_icon_name(&desktop).as_deref(), Some(name));
-        assert_ne!(name, fallback_name);
+        assert_eq!(fs::read(artwork).unwrap(), artwork_bytes);
+        assert_eq!(
+            super::desktop_icon_name(&desktop).as_deref(),
+            artwork.to_str()
+        );
+        assert_ne!(artwork, fallback_menu);
         assert!(!fallback_menu.exists());
         fs::remove_dir_all(root).unwrap();
     }

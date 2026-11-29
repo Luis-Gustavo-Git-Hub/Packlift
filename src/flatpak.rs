@@ -66,7 +66,11 @@ pub fn filesystem_enabled(permissions: &str, path: &str) -> bool {
                 .split(';')
                 .filter(|value| !value.is_empty())
                 .filter_map(|value| {
-                    if value == path {
+                    if value == path
+                        || value.split_once(':').is_some_and(|(location, mode)| {
+                            location == path && matches!(mode, "ro" | "rw" | "create")
+                        })
+                    {
                         Some(true)
                     } else if value.strip_prefix('!') == Some(path) {
                         Some(false)
@@ -326,7 +330,7 @@ mod tests {
     #[test]
     fn filesystem_switches_read_explicit_allow_and_deny_rules() {
         let permissions =
-            "[Context]\nfilesystems=home;xdg-download;!xdg-download;host;\n[Other]\nfilesystems=!home;\n";
+            "[Context]\nfilesystems=home:ro;xdg-download;!xdg-download;host;\n[Other]\nfilesystems=!home;\n";
         assert!(filesystem_enabled(permissions, "home"));
         assert!(!filesystem_enabled(permissions, "xdg-download"));
         assert!(filesystem_enabled(permissions, "host"));

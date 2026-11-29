@@ -28,6 +28,8 @@ pub(super) fn launch_settings(
     panel.append(&group);
 
     let runtime = adw::ComboRow::builder().title(tr("Runtime")).build();
+    runtime.set_factory(Some(&runtime_name_factory()));
+    runtime.set_list_factory(Some(&runtime_name_factory()));
     group.add(&runtime);
     let executable = record["exports"][0]["wine_args"][0]
         .as_str()
@@ -235,7 +237,7 @@ pub(super) fn launch_settings(
             if let Some(path) = current_path.clone().filter(|_| missing) {
                 available.push(path);
             }
-            let mut labels = vec!["Wine".to_owned(), tr("Proton (automatic)").to_owned()];
+            let mut labels = vec!["Wine".to_owned(), tr("GE-Proton (automatic)").to_owned()];
             labels.extend(available.iter().map(|path| {
                 format!(
                     "Proton · {}",
@@ -364,4 +366,53 @@ pub(super) fn launch_settings(
         });
     });
     panel
+}
+
+fn runtime_name_factory() -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        item.set_child(Some(&runtime_name_label()));
+    });
+    factory.connect_bind(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let (Some(label), Some(name)) = (
+            item.child().and_downcast::<gtk::Label>(),
+            item.item().and_downcast::<gtk::StringObject>(),
+        ) {
+            let name = name.string();
+            label.set_label(&name);
+            label.set_tooltip_text(Some(&name));
+        }
+    });
+    factory
+}
+
+fn runtime_name_label() -> gtk::Label {
+    gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .ellipsize(gtk::pango::EllipsizeMode::None)
+        .max_width_chars(36)
+        .build()
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_names_wrap_instead_of_losing_the_version_suffix() {
+    crate::with_gtk_test(|| {
+        let row = runtime_name_label();
+        let name = "Proton · GE-Proton-very-long-name-12.345";
+        row.set_label(name);
+        let layout = row.layout();
+        layout.set_width(150 * gtk::pango::SCALE);
+        assert!(layout.line_count() > 1);
+        assert!(!layout.is_ellipsized());
+        assert_eq!(layout.text(), name);
+    });
 }

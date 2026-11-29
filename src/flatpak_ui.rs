@@ -1,4 +1,9 @@
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+    sync::Arc,
+};
 
 use adw::prelude::*;
 use packlift::{
@@ -6,56 +11,34 @@ use packlift::{
     flatpak::{
         filesystem_enabled, Access, BusAccess, Change, FileAccess, FlatpakTarget, Permissions,
     },
+    system::Runner,
 };
 use serde_json::Value;
 
-use crate::{home_label, i18n::tr, installer, text_button};
+use crate::{home_label, i18n::tr, text_button};
 
 struct PermissionSwitch {
     kind: Access,
     key: &'static str,
     row: adw::SwitchRow,
-    original: Cell<bool>,
 }
 
 impl PermissionSwitch {
     fn load(&self, permissions: &str) {
-        let active = self.kind.enabled(permissions, self.key);
-        self.row.set_active(active);
-        self.original.set(active);
-    }
-
-    fn change(&self) -> Option<Change> {
-        let active = self.row.is_active();
-        (active != self.original.get()).then_some(Change::Toggle(self.kind, self.key, active))
+        self.row
+            .set_active(self.kind.enabled(permissions, self.key));
     }
 }
 
 struct FilesystemSwitch {
     key: &'static str,
     row: adw::SwitchRow,
-    original: Cell<bool>,
 }
 
 impl FilesystemSwitch {
     fn load(&self, permissions: &str) {
-        let active = filesystem_enabled(permissions, self.key);
-        self.row.set_active(active);
-        self.original.set(active);
-    }
-
-    fn change(&self) -> Option<Change> {
-        let active = self.row.is_active();
-        (active != self.original.get()).then(|| {
-            Change::Filesystem(
-                self.key.into(),
-                if active {
-                    FileAccess::ReadWrite
-                } else {
-                    FileAccess::Deny
-                },
-            )
-        })
+        self.row
+            .set_active(filesystem_enabled(permissions, self.key));
     }
 }
 
@@ -140,12 +123,7 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
         let group = adw::PreferencesGroup::builder().title(tr(title)).build();
         for &(kind, key, label) in entries {
             let row = adw::SwitchRow::builder().title(tr(label)).build();
-            let switch = PermissionSwitch {
-                kind,
-                key,
-                row,
-                original: Cell::new(false),
-            };
+            let switch = PermissionSwitch { kind, key, row };
             group.add(&switch.row);
             switches.push(switch);
         }
@@ -170,11 +148,7 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
     .into_iter()
     .map(|(key, label)| {
         let row = adw::SwitchRow::builder().title(tr(label)).build();
-        let switch = FilesystemSwitch {
-            key,
-            row,
-            original: Cell::new(false),
-        };
+        let switch = FilesystemSwitch { key, row };
         filesystem_group.add(&switch.row);
         switch
     })
@@ -272,38 +246,20 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
     ));
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let reset = text_button(tr("Restore defaults…"));
-    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    let save = text_button(tr("Save"));
-    save.add_css_class("suggested-action");
     actions.append(&reset);
-    actions.append(&spacer);
-    actions.append(&save);
-    prepend_actions(&controls, &actions);
+    controls.prepend(&actions);
 
     let switches = Rc::new(switches);
     let update = {
         let switches = switches.clone();
         let filesystem_switches = filesystem_switches.clone();
-        let entries = [
-            path.clone(),
-            service.clone(),
-            variable.clone(),
-            value.clone(),
-        ];
         let reset_portal = reset_portal.downgrade();
-        move |permissions: Permissions, reload_edits: bool| {
-            if reload_edits {
-                for switch in &*switches {
-                    switch.load(&permissions.effective);
-                }
-                for switch in filesystem_switches.iter() {
-                    switch.load(&permissions.effective);
-                }
-                location.set_selected(0);
-                for entry in &entries {
-                    entry.set_text("");
-                }
+        move |permissions: Permissions| {
+            for switch in &*switches {
+                switch.load(&permissions.effective);
+            }
+            for switch in filesystem_switches.iter() {
+                switch.load(&permissions.effective);
             }
             effective.set_text(if permissions.effective.trim().is_empty() {
                 tr("No permissions reported.")
@@ -332,6 +288,9 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
         retry: retry.downgrade(),
         update: Box::new(update),
         busy: Cell::new(false),
+        syncing: Cell::new(false),
+        pending: RefCell::new(VecDeque::new()),
+        failure: RefCell::new(None),
     });
     let start = editor.clone();
     panel.connect_map(move |_| {
@@ -345,52 +304,49 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
     let reload = editor.clone();
     retry.connect_clicked(move |_| reload.run(Action::Load));
 
-    let save_editor = editor.clone();
-    let filesystem_switches_for_save = filesystem_switches.clone();
-    save.connect_clicked(move |_| {
-        let mut changes: Vec<_> = switches
-            .iter()
-            .filter_map(PermissionSwitch::change)
-            .collect();
-        changes.extend(
-            filesystem_switches_for_save
-                .iter()
-                .filter_map(FilesystemSwitch::change),
-        );
-        if !path.text().trim().is_empty() {
-            let mode = match file_modes.selected() {
-                1 => FileAccess::ReadOnly,
-                2 => FileAccess::Create,
-                3 => FileAccess::Deny,
-                _ => FileAccess::ReadWrite,
-            };
-            changes.push(Change::Filesystem(path.text().trim().into(), mode));
+    for switch in &*switches {
+        let (kind, key) = (switch.kind, switch.key);
+        autosave_switch(&switch.row, &editor, move |active| {
+            Change::Toggle(kind, key, active)
+        });
+    }
+    for switch in &*filesystem_switches {
+        let key = switch.key;
+        autosave_switch(&switch.row, &editor, move |active| {
+            Change::Filesystem(
+                key.into(),
+                if active {
+                    FileAccess::ReadWrite
+                } else {
+                    FileAccess::Deny
+                },
+            )
+        });
+    }
+    add_rule(&filesystem, &editor, move || {
+        let mode = match file_modes.selected() {
+            1 => FileAccess::ReadOnly,
+            2 => FileAccess::Create,
+            3 => FileAccess::Deny,
+            _ => FileAccess::ReadWrite,
+        };
+        Change::Filesystem(path.text().trim().into(), mode)
+    });
+    add_rule(&bus, &editor, move || {
+        let level = match bus_modes.selected() {
+            1 => BusAccess::Own,
+            2 => BusAccess::Deny,
+            _ => BusAccess::Talk,
+        };
+        Change::Bus {
+            system: bus_scope.selected() == 1,
+            name: service.text().trim().into(),
+            level,
         }
-        if !service.text().trim().is_empty() {
-            let level = match bus_modes.selected() {
-                1 => BusAccess::Own,
-                2 => BusAccess::Deny,
-                _ => BusAccess::Talk,
-            };
-            changes.push(Change::Bus {
-                system: bus_scope.selected() == 1,
-                name: service.text().trim().into(),
-                level,
-            });
-        }
-        if !variable.text().trim().is_empty() || !value.text().is_empty() {
-            changes.push(Change::Environment {
-                name: variable.text().trim().into(),
-                value: (env_modes.selected() == 0).then(|| value.text().into()),
-            });
-        }
-        if changes.is_empty() {
-            if let Some(status) = save_editor.status.upgrade() {
-                set_status(&status, tr("No changes to save."), false);
-            }
-        } else {
-            save_editor.run(Action::Save(changes));
-        }
+    });
+    add_rule(&environment, &editor, move || Change::Environment {
+        name: variable.text().trim().into(),
+        value: (env_modes.selected() == 0).then(|| value.text().into()),
     });
 
     for (button, portal_only, question, detail) in [
@@ -435,7 +391,7 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
 
 enum Action {
     Load,
-    Save(Vec<Change>),
+    Save(Change),
     Reset { portal_only: bool },
 }
 
@@ -444,51 +400,75 @@ struct Editor {
     controls: glib::WeakRef<gtk::Box>,
     status: glib::WeakRef<gtk::Label>,
     retry: glib::WeakRef<gtk::Button>,
-    update: Box<dyn Fn(Permissions, bool)>,
+    update: Box<dyn Fn(Permissions)>,
     busy: Cell<bool>,
+    syncing: Cell<bool>,
+    pending: RefCell<VecDeque<Action>>,
+    failure: RefCell<Option<String>>,
 }
 
 impl Editor {
     fn run(self: &Rc<Self>, action: Action) {
-        let (Some(controls), Some(status), Some(retry)) = (
-            self.controls.upgrade(),
-            self.status.upgrade(),
-            self.retry.upgrade(),
-        ) else {
-            return;
-        };
         if self.busy.replace(true) {
+            if !matches!(action, Action::Load) {
+                self.pending.borrow_mut().push_back(action);
+            }
             return;
         }
-        controls.set_sensitive(false);
-        retry.set_visible(false);
-        status.set_visible(true);
-        let (pending, done, reload_edits) = match &action {
-            Action::Load => (tr("Loading permissions…"), "", true),
+        let saving = matches!(action, Action::Save(_));
+        let (pending, done) = match &action {
+            Action::Load => (tr("Loading permissions…"), ""),
             Action::Save(_) => (
-                tr("Working…"),
+                tr("Saving permissions…"),
                 tr("Permissions saved. Restart the app to apply them."),
-                true,
             ),
-            Action::Reset { portal_only } => {
-                (tr("Working…"), tr("Permissions reset."), !portal_only)
-            }
+            Action::Reset { .. } => (tr("Working…"), tr("Permissions reset.")),
         };
-        set_status(&status, pending, false);
+        if let Some(controls) = self.controls.upgrade() {
+            controls.set_sensitive(saving);
+        }
+        if let Some(retry) = self.retry.upgrade() {
+            retry.set_visible(false);
+        }
+        if let Some(status) = self.status.upgrade() {
+            status.set_visible(true);
+            set_status(&status, pending, false);
+        }
         let editor = self.clone();
         let target = self.target.clone();
+        let hold = gio::Application::default().map(|app| app.hold());
         glib::MainContext::default().spawn_local(async move {
-            let result = gio::spawn_blocking(move || -> Result<Result<Permissions>> {
-                let runner = installer()?.runner;
-                match action {
-                    Action::Load => {}
-                    Action::Save(changes) => target.apply(&runner, &changes)?,
-                    Action::Reset { portal_only } => target.reset(&runner, portal_only)?,
-                }
-                Ok(target.permissions(&runner))
+            let _hold = hold;
+            let result = gio::spawn_blocking(move || -> Result<_> {
+                let runner = Runner::new(None, Arc::new(|_| {}))?;
+                let applied = match action {
+                    Action::Load => Ok(()),
+                    Action::Save(change) => target.apply(&runner, &[change]),
+                    Action::Reset { portal_only } => target.reset(&runner, portal_only),
+                };
+                Ok((applied, target.permissions(&runner)))
             })
             .await;
+            let permissions = match result {
+                Ok(Ok((applied, permissions))) => {
+                    if let Err(error) = applied {
+                        editor.failure.replace(Some(error.to_string()));
+                    }
+                    permissions.map_err(|error| error.to_string())
+                }
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err(tr("The operation ended unexpectedly.").to_owned()),
+            };
             editor.busy.set(false);
+            let next = editor.pending.borrow_mut().pop_front();
+            if let Some(next) = next {
+                if let Err(error) = permissions {
+                    editor.failure.replace(Some(error));
+                }
+                editor.run(next);
+                return;
+            }
+            let failure = editor.failure.take();
             let (Some(controls), Some(status), Some(retry)) = (
                 editor.controls.upgrade(),
                 editor.status.upgrade(),
@@ -496,37 +476,53 @@ impl Editor {
             ) else {
                 return;
             };
-            match result {
-                Ok(Ok(Ok(permissions))) => {
-                    (editor.update)(permissions, reload_edits);
+            match permissions {
+                Ok(permissions) => {
+                    editor.syncing.set(true);
+                    (editor.update)(permissions);
+                    editor.syncing.set(false);
                     controls.set_sensitive(true);
                     controls.set_visible(true);
-                    status.set_visible(!done.is_empty());
-                    if !done.is_empty() {
+                    status.set_visible(failure.is_some() || !done.is_empty());
+                    if let Some(error) = failure {
+                        set_status(&status, &error, true);
+                    } else if !done.is_empty() {
                         set_status(&status, done, false);
                     }
                 }
-                Ok(Ok(Err(error))) => {
-                    let message = if done.is_empty() {
-                        error.to_string()
-                    } else {
-                        format!("{done} {error}")
-                    };
-                    set_status(&status, &message, true);
-                    retry.set_visible(true);
-                }
-                Ok(Err(error)) => {
-                    set_status(&status, &error.to_string(), true);
-                    controls.set_sensitive(!done.is_empty());
-                    retry.set_visible(done.is_empty());
-                }
-                Err(_) => {
-                    set_status(&status, tr("The operation ended unexpectedly."), true);
+                Err(error) => {
+                    controls.set_sensitive(false);
+                    set_status(&status, failure.as_deref().unwrap_or(&error), true);
                     retry.set_visible(true);
                 }
             }
         });
     }
+}
+
+fn autosave_switch(
+    row: &adw::SwitchRow,
+    editor: &Rc<Editor>,
+    change: impl Fn(bool) -> Change + 'static,
+) {
+    let editor = Rc::downgrade(editor);
+    row.connect_active_notify(move |row| {
+        if let Some(editor) = editor.upgrade().filter(|editor| !editor.syncing.get()) {
+            editor.run(Action::Save(change(row.is_active())));
+        }
+    });
+}
+
+fn add_rule(row: &adw::ExpanderRow, editor: &Rc<Editor>, change: impl Fn() -> Change + 'static) {
+    let button = text_button(tr("Add rule"));
+    button.set_halign(gtk::Align::End);
+    let editor = Rc::downgrade(editor);
+    button.connect_clicked(move |_| {
+        if let Some(editor) = editor.upgrade() {
+            editor.run(Action::Save(change()));
+        }
+    });
+    row.add_row(&button);
 }
 
 fn rule_group(group: &adw::PreferencesGroup, title: &str) -> adw::ExpanderRow {
@@ -580,45 +576,74 @@ fn set_status(label: &gtk::Label, message: &str, error: bool) {
     label.announce(message, gtk::AccessibleAnnouncementPriority::Medium);
 }
 
-fn prepend_actions(controls: &gtk::Box, actions: &gtk::Box) {
-    controls.prepend(actions);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn save_and_reset_actions_are_first_in_the_permissions_editor() {
+    fn permissions_editor_keeps_restore_defaults_without_a_save_button() {
         crate::with_gtk_test(|| {
-            let controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
-            let filesystem = gtk::Label::new(Some("Files and folders"));
-            controls.append(&filesystem);
-            let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            actions.append(&gtk::Button::with_label("Reset"));
-            actions.append(&gtk::Button::with_label("Save"));
-            prepend_actions(&controls, &actions);
-            assert_eq!(controls.first_child(), Some(actions.clone().upcast()));
-            assert_eq!(actions.next_sibling(), Some(filesystem.upcast()));
+            let window = adw::ApplicationWindow::builder().build();
+            let panel = editor(
+                &window,
+                &serde_json::json!({"target": "org.example.App/x86_64/stable"}),
+            );
+            let controls = panel.last_child().unwrap().downcast::<gtk::Box>().unwrap();
+            let actions = controls
+                .first_child()
+                .unwrap()
+                .downcast::<gtk::Box>()
+                .unwrap();
+            let reset = actions
+                .first_child()
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap();
+            assert_eq!(reset.label().as_deref(), Some(tr("Restore defaults…")));
+            assert!(reset.next_sibling().is_none());
         });
     }
 
     #[test]
-    fn filesystem_permission_switch_loads_and_tracks_changes() {
+    fn toggles_queue_user_changes_without_saving_the_loaded_values() {
         crate::with_gtk_test(|| {
+            let editor = Rc::new(Editor {
+                target: Arc::new(FlatpakTarget {
+                    reference: String::new(),
+                    installation: String::new(),
+                }),
+                controls: glib::WeakRef::new(),
+                status: glib::WeakRef::new(),
+                retry: glib::WeakRef::new(),
+                update: Box::new(|_| {}),
+                busy: Cell::new(true),
+                syncing: Cell::new(true),
+                pending: RefCell::default(),
+                failure: RefCell::default(),
+            });
             let switch = FilesystemSwitch {
                 key: "xdg-download",
                 row: adw::SwitchRow::new(),
-                original: Cell::new(false),
             };
+            autosave_switch(&switch.row, &editor, |active| {
+                Change::Toggle(Access::Share, "network", active)
+            });
             switch.load("[Context]\nfilesystems=xdg-download;\n");
             assert!(switch.row.is_active());
-            assert!(switch.change().is_none());
+            assert!(editor.pending.borrow().is_empty());
+            editor.syncing.set(false);
             switch.row.set_active(false);
+            switch.row.set_active(true);
+            let mut pending = editor.pending.borrow_mut();
             assert!(matches!(
-                switch.change(),
-                Some(Change::Filesystem(_, FileAccess::Deny))
+                pending.pop_front(),
+                Some(Action::Save(Change::Toggle(_, "network", false)))
             ));
+            assert!(matches!(
+                pending.pop_front(),
+                Some(Action::Save(Change::Toggle(_, "network", true)))
+            ));
+            assert!(pending.is_empty());
         });
     }
 }

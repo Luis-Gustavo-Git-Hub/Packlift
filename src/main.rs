@@ -1205,6 +1205,11 @@ fn library_detail(
                 "dim-label",
             ));
         }
+        "local" if record["sandbox_only"] != true => {
+            if let Some(id) = record["id"].as_str() {
+                settings.append(&menu_shortcut_repair(id));
+            }
+        }
         _ => {
             settings.append(&home_label(
                 tr("This app has no additional settings in Packlift."),
@@ -1213,6 +1218,43 @@ fn library_detail(
         }
     }
     content.append(&settings);
+    content
+}
+
+fn menu_shortcut_repair(id: &str) -> gtk::Box {
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let button = text_button(tr("Repair menu shortcut"));
+    button.set_halign(gtk::Align::Start);
+    let status = home_label("", "dim-label");
+    status.set_visible(false);
+    let app_id = id.to_owned();
+    let status_ref = status.downgrade();
+    button.connect_clicked(move |button| {
+        button.set_sensitive(false);
+        let button = button.downgrade();
+        let status_ref = status_ref.clone();
+        let app_id = app_id.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let result = gio::spawn_blocking(move || {
+                installer().and_then(|manager| manager.repair_local_menu_shortcut(&app_id))
+            })
+            .await;
+            if let Some(button) = button.upgrade() {
+                button.set_sensitive(true);
+            }
+            if let Some(status) = status_ref.upgrade() {
+                let message = match result {
+                    Ok(Ok(())) => tr("Menu shortcut updated.").to_owned(),
+                    Ok(Err(error)) => error.to_string(),
+                    Err(_) => tr("Could not update the menu shortcut.").to_owned(),
+                };
+                status.set_label(&message);
+                status.set_visible(true);
+            }
+        });
+    });
+    content.append(&button);
+    content.append(&status);
     content
 }
 
@@ -1307,7 +1349,7 @@ fn program_runtime_label(record: &Value) -> String {
         .as_str()
         .and_then(|path| Path::new(path).file_name())
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| tr("Proton (automatic)").into())
+        .unwrap_or_else(|| tr("GE-Proton (automatic)").into())
 }
 
 fn open_package(app: &adw::Application, path: &Path) {
@@ -1581,7 +1623,7 @@ fn populate_package_review(
             }
             body.append(&options);
 
-            let runtime = gtk::DropDown::from_strings(&["Wine", "Proton"]);
+            let runtime = gtk::DropDown::from_strings(&["Wine", tr("GE-Proton (automatic)")]);
             if ["exe", "setup", "msi"].contains(&package.kind.as_str()) {
                 if installer()
                     .map(|m| m.preferences().0 == "proton")
@@ -2923,7 +2965,7 @@ fn settings_dialog(window: &adw::ApplicationWindow) {
     content.set_margin_bottom(12);
     content.set_margin_start(12);
     content.set_margin_end(12);
-    let choices = gtk::DropDown::from_strings(&["Wine", "Proton"]);
+    let choices = gtk::DropDown::from_strings(&["Wine", tr("GE-Proton (automatic)")]);
     choices.update_property(&[gtk::accessible::Property::Label(tr(
         "Default Windows runtime",
     ))]);

@@ -5,6 +5,12 @@ Command copied|Comando copiado|Comando copiado|Команда скопирова
 Packlift needs to run commands on your Linux system to use Toolbx, install packages and open programs. This permission allows commands to run with your account's access. Copy and run the command in your terminal, then close all Packlift windows and reopen the app.|Para usar o Toolbx, instalar pacotes e abrir programas, o Packlift precisa executar comandos no Linux com as permissões da sua conta. Copie o comando, execute-o no terminal, feche todas as janelas do Packlift e abra o app novamente.|Packlift necesita ejecutar comandos con los permisos de tu cuenta para usar Toolbx, instalar paquetes y abrir programas. Copia y ejecuta el comando en la terminal. Después, cierra todas las ventanas de Packlift y vuelve a abrirlo.|Для работы с Toolbx, установки пакетов и запуска программ Packlift нужны права вашей учётной записи. Скопируйте команду и выполните её в терминале. Затем закройте все окна Packlift и снова откройте приложение.|Packlift 需要以您的账户权限运行 Linux 命令，才能使用 Toolbx、安装软件包和打开程序。请在终端中运行复制的命令，然后关闭所有 Packlift 窗口并重新打开应用。
 Packlift menu|Menu do Packlift|Menú de Packlift|Меню Packlift|Packlift 菜单
 Settings|Configurações|Configuración|Настройки|设置
+Repair menu shortcut|Reparar atalho no menu|Reparar acceso directo del menú|Исправить ярлык в меню|修复菜单快捷方式
+Menu shortcut updated.|Atalho do menu atualizado.|Se actualizó el acceso directo del menú.|Ярлык в меню обновлён.|菜单快捷方式已更新。
+Could not update the menu shortcut.|Não foi possível atualizar o atalho do menu.|No se pudo actualizar el acceso directo del menú.|Не удалось обновить ярлык в меню.|无法更新菜单快捷方式。
+Saving permissions…|Salvando permissões…|Guardando permisos…|Сохранение разрешений…|正在保存权限…
+Add rule|Adicionar regra|Añadir regla|Добавить правило|添加规则
+GE-Proton (automatic)|GE-Proton (automático)|GE-Proton (automático)|GE-Proton (автоматически)|GE-Proton（自动）
 View Packlift logs|Ver logs do Packlift|Ver registros de Packlift|Открыть журнал Packlift|查看 Packlift 日志
 Clean unused environments…|Limpar ambientes sem uso…|Limpiar entornos sin usar…|Очистить неиспользуемые среды…|清理未使用的环境…
 Clean unused environments?|Limpar ambientes sem uso?|¿Limpiar entornos sin usar?|Очистить неиспользуемые среды?|清理未使用的环境？
