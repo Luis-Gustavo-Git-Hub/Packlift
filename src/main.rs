@@ -1384,7 +1384,7 @@ fn open_package_review(
 
 fn package_review_window(app: &adw::Application) -> adw::ApplicationWindow {
     let window = adw::ApplicationWindow::new(app);
-    window.set_default_size(760, 640);
+    window.set_default_size(640, 480);
     window.set_resizable(false);
     window
 }
@@ -2319,6 +2319,9 @@ fn notify_flatpak_installed(app: &adw::Application, record: &Value) {
 fn show_success(app: &adw::Application, window: &adw::ApplicationWindow, record: &Value) {
     let app = app.clone();
     let package_review = window.widget_name() == "packlift-package-review";
+    if package_review {
+        window.set_default_size(600, 400);
+    }
     let already_installed = record["flatpak_already_installed"] == true;
     let self_install = record["flatpak_app_id"] == APP_ID;
     let record_is_flatpak = record["method"] == "flatpak";
@@ -3225,7 +3228,7 @@ mod package_review_tests {
         assert_review_body_remains_in_original_scroll(&fixture);
         assert!(fixture.body.first_child().unwrap().is::<gtk::Box>());
 
-        assert_eq!(fixture.window.default_size(), (760, 640));
+        assert_eq!(fixture.window.default_size(), (640, 480));
         assert!(!fixture.window.is_resizable());
         assert!(fixture.scroll.vexpands());
         assert_eq!(
@@ -3266,6 +3269,22 @@ mod package_review_tests {
         assert_review_body_remains_in_original_scroll(&fixture);
         assert!(fixture.body.first_child().unwrap().is::<gtk::Label>());
         fixture.window.close();
+    }
+
+    #[test]
+    fn package_install_success_uses_a_compact_window() {
+        with_gtk_test(|| {
+            let fixture = fixture();
+            show_success(
+                &fixture.app,
+                &fixture.window,
+                &serde_json::json!({"name": "Example program", "method": "native"}),
+            );
+
+            assert_eq!(fixture.window.default_size(), (600, 400));
+            assert!(!fixture.window.is_resizable());
+            fixture.window.close();
+        });
     }
 
     fn find_install_button(widget: &gtk::Widget) -> Option<gtk::Button> {
