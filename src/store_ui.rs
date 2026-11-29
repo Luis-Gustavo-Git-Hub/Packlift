@@ -898,6 +898,9 @@ impl StoreView {
     }
 
     fn prepare_banner(self: &Rc<Self>, apps: &[StoreChoice]) {
+        if !should_show_featured_banner(apps.len()) {
+            return;
+        }
         let mut requested = self.banner_requested.borrow_mut();
         if requested.len() >= 6 && self.carousel.n_pages() > 0 {
             return;
@@ -951,6 +954,7 @@ impl StoreView {
                             .borrow()
                             .as_ref()
                             .is_some_and(CatalogSearch::is_explore)
+                        && view.list.children().len() > 24
                         && view.carousel.n_pages() < 4
                     {
                         let mut child = view.list.first_child();
@@ -983,6 +987,9 @@ impl StoreView {
     }
 
     fn render_banner(&self, apps: &[StoreChoice]) -> Option<String> {
+        if !should_show_featured_banner(apps.len()) {
+            return None;
+        }
         let banners = self.banners.borrow();
         let mut first = None;
         for banner in banners
@@ -995,6 +1002,10 @@ impl StoreView {
         }
         first
     }
+}
+
+fn should_show_featured_banner(app_count: usize) -> bool {
+    app_count > 24
 }
 
 fn store_pagination() -> (gtk::Box, gtk::Button, gtk::Label, gtk::Button) {
@@ -1357,6 +1368,12 @@ mod discovery_preview_tests {
     }
 
     #[test]
+    fn featured_banner_does_not_remove_a_card_from_a_full_grid() {
+        assert!(!should_show_featured_banner(24));
+        assert!(should_show_featured_banner(25));
+    }
+
+    #[test]
     fn category_failures_schedule_an_automatic_retry() {
         crate::with_gtk_test(|| {
             let button = gtk::Button::new();
@@ -1485,26 +1502,7 @@ fn show_addons(
     heading.append(&introduction);
     hero.append(&heading);
     body.append(&hero);
-    let loading = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    loading.add_css_class("packlift-addon-loading");
-    loading.set_margin_top(8);
-    loading.set_margin_bottom(8);
-    loading.set_halign(gtk::Align::Center);
-    loading.set_vexpand(true);
-    loading.set_valign(gtk::Align::Center);
-    loading.set_size_request(-1, 440);
-    let spinner = gtk::Spinner::new();
-    spinner.set_size_request(36, 36);
-    spinner.set_halign(gtk::Align::Center);
-    spinner.start();
-    loading.append(&spinner);
-    let loading_message = home_label(
-        tr("Checking configured repositories. This may take a little while."),
-        "dim-label",
-    );
-    loading_message.set_max_width_chars(68);
-    loading_message.set_halign(gtk::Align::Center);
-    loading.append(&loading_message);
+    let (loading, spinner) = addon_loading_indicator();
     body.append(&loading);
     let retry = gtk::Button::new();
     retry.set_visible(false);
@@ -1648,6 +1646,29 @@ fn show_addons(
     let load_on_retry = load.clone();
     retry.connect_clicked(move |_| load_on_retry());
     load();
+}
+
+fn addon_loading_indicator() -> (gtk::Box, gtk::Spinner) {
+    let loading = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    loading.add_css_class("packlift-addon-loading");
+    loading.set_margin_top(8);
+    loading.set_margin_bottom(8);
+    loading.set_hexpand(true);
+    let spinner = gtk::Spinner::new();
+    spinner.set_size_request(24, 24);
+    spinner.set_valign(gtk::Align::Center);
+    spinner.start();
+    loading.append(&spinner);
+    let message = home_label(
+        tr("Checking configured repositories. This may take a little while."),
+        "dim-label",
+    );
+    message.set_max_width_chars(68);
+    message.set_hexpand(true);
+    message.set_wrap(true);
+    message.set_valign(gtk::Align::Center);
+    loading.append(&message);
+    (loading, spinner)
 }
 
 fn addon_row(
@@ -1830,6 +1851,22 @@ fn queue_addon_install(
 #[cfg(test)]
 mod addon_tests {
     use super::*;
+
+    #[test]
+    fn addon_loading_indicator_is_a_compact_full_width_row() {
+        crate::with_gtk_test(|| {
+            let (loading, spinner) = addon_loading_indicator();
+
+            assert_eq!(loading.orientation(), gtk::Orientation::Horizontal);
+            assert_eq!(loading.height_request(), -1);
+            assert!(!loading.vexpands());
+            assert_eq!(
+                loading.first_child().unwrap(),
+                spinner.upcast::<gtk::Widget>()
+            );
+            assert!(loading.has_css_class("packlift-addon-loading"));
+        });
+    }
 
     #[test]
     fn addon_rows_keep_actions_on_one_line_and_identify_runtime_variants() {
