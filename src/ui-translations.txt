@@ -528,6 +528,7 @@ Already installed|Já instalado|||
 This version of {name} is already installed.|Esta versão de {name} já está instalada.|||
 Close all Packlift windows and open it again from your app menu to use this version.|Feche todas as janelas do Packlift e abra o app novamente pelo menu para usar esta versão.|||
 Loading apps…|Carregando aplicativos…|||
+Loading more apps…|Carregando mais aplicativos…|||
 Include nearby files|Incluir arquivos próximos|||
 Copy files beside this executable only if the program needs them (up to 512 MiB).|Copie arquivos ao lado deste executável somente se o programa precisar deles (até 512 MiB).|||
 No apps found in this category.|Nenhum aplicativo encontrado nesta categoria.|||

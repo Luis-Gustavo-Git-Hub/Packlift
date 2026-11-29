@@ -3149,9 +3149,12 @@ mod package_review_tests {
     }
 
     fn fixture() -> ReviewFixture {
-        let app = adw::Application::builder()
-            .application_id("io.github.luis_gustavo_git_hub.Packlift.ReviewTest")
-            .build();
+        static NEXT_TEST_APP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let app_id = format!(
+            "io.github.luis_gustavo_git_hub.Packlift.ReviewTest{}",
+            NEXT_TEST_APP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let app = adw::Application::builder().application_id(app_id).build();
         app.register(None::<&gio::Cancellable>).unwrap();
         let window = package_review_window(&app);
         let toolbar = adw::ToolbarView::new();

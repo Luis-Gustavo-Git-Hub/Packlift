@@ -1201,11 +1201,12 @@ fn load_discovery_preview<T: Send + 'static>(
                 } else {
                     let more = more.as_ref().and_then(glib::WeakRef::upgrade);
                     set_discovery_preview_state(
-                        DiscoveryPreviewState::Failed,
+                        DiscoveryPreviewState::Loading,
                         &status,
                         &retry,
                         more.as_ref(),
                     );
+                    schedule_category_retry(&retry);
                 }
             });
         }
@@ -1220,7 +1221,6 @@ enum DiscoveryPreviewState {
     Loading,
     Loaded,
     Empty,
-    Failed,
 }
 
 fn set_discovery_preview_state(
@@ -1253,14 +1253,6 @@ fn set_discovery_preview_state(
                 more.set_visible(false);
             }
         }
-        DiscoveryPreviewState::Failed => {
-            status.set_text(tr("Could not load apps in this category."));
-            status.set_visible(true);
-            retry.set_visible(true);
-            if let Some(more) = more {
-                more.set_visible(false);
-            }
-        }
     }
 }
 
@@ -1269,7 +1261,7 @@ mod discovery_preview_tests {
     use super::*;
 
     #[test]
-    fn failed_preview_keeps_retry_available_and_hides_more() {
+    fn preview_loading_keeps_retry_hidden_until_results_arrive() {
         crate::with_gtk_test(|| {
             let status = gtk::Label::new(None);
             let retry = gtk::Button::with_label("Try again");
@@ -1286,13 +1278,13 @@ mod discovery_preview_tests {
             assert!(!more.is_visible());
 
             set_discovery_preview_state(
-                DiscoveryPreviewState::Failed,
+                DiscoveryPreviewState::Loading,
                 &status,
                 &retry,
                 Some(&more),
             );
-            assert_eq!(status.text(), tr("Could not load apps in this category."));
-            assert!(retry.is_visible());
+            assert_eq!(status.text(), tr("Loading apps…"));
+            assert!(!retry.is_visible());
             assert!(!more.is_visible());
 
             set_discovery_preview_state(
@@ -1304,6 +1296,72 @@ mod discovery_preview_tests {
             assert!(!status.is_visible());
             assert!(!retry.is_visible());
             assert!(more.is_visible());
+        });
+    }
+
+    #[test]
+    fn collection_load_screen_stays_visible_until_success() {
+        crate::with_gtk_test(|| {
+            let loading = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            let next_loading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let status = gtk::Label::new(None);
+            let retry = gtk::Button::with_label("Try again");
+
+            set_collection_load_state(
+                CollectionLoadState::LoadingFirstPage,
+                &loading,
+                &next_loading,
+                &status,
+                &retry,
+            );
+            assert!(loading.is_visible());
+            assert!(!status.is_visible());
+            assert!(!retry.is_visible());
+
+            set_collection_load_state(
+                CollectionLoadState::LoadingFirstPage,
+                &loading,
+                &next_loading,
+                &status,
+                &retry,
+            );
+            assert!(loading.is_visible());
+            assert!(!status.is_visible());
+            assert!(!retry.is_visible());
+
+            set_collection_load_state(
+                CollectionLoadState::Ready,
+                &loading,
+                &next_loading,
+                &status,
+                &retry,
+            );
+            assert!(!loading.is_visible());
+            assert!(!next_loading.is_visible());
+            assert!(!status.is_visible());
+            assert!(!retry.is_visible());
+        });
+    }
+
+    #[test]
+    fn category_failures_schedule_an_automatic_retry() {
+        crate::with_gtk_test(|| {
+            let button = gtk::Button::new();
+            button.set_visible(false);
+            let attempts = Rc::new(Cell::new(0));
+            let attempts_for_click = attempts.clone();
+            button.connect_clicked(move |_| attempts_for_click.set(attempts_for_click.get() + 1));
+
+            let main_loop = glib::MainLoop::new(None, false);
+            let loop_for_timeout = main_loop.clone();
+            glib::timeout_add_local_once(Duration::from_millis(100), move || {
+                loop_for_timeout.quit();
+            });
+            schedule_category_retry_after(&button, Duration::from_millis(1));
+            main_loop.run();
+
+            assert_eq!(attempts.get(), 1);
+            assert!(!button.is_visible());
         });
     }
 
@@ -1414,12 +1472,17 @@ fn show_addons(
     heading.append(&introduction);
     hero.append(&heading);
     body.append(&hero);
-    let loading = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let loading = gtk::Box::new(gtk::Orientation::Vertical, 12);
     loading.add_css_class("packlift-addon-loading");
     loading.set_margin_top(8);
     loading.set_margin_bottom(8);
+    loading.set_halign(gtk::Align::Center);
+    loading.set_vexpand(true);
+    loading.set_valign(gtk::Align::Center);
+    loading.set_size_request(-1, 440);
     let spinner = gtk::Spinner::new();
-    spinner.set_size_request(24, 24);
+    spinner.set_size_request(36, 36);
+    spinner.set_halign(gtk::Align::Center);
     spinner.start();
     loading.append(&spinner);
     let loading_message = home_label(
@@ -1427,9 +1490,12 @@ fn show_addons(
         "dim-label",
     );
     loading_message.set_max_width_chars(68);
-    loading_message.set_valign(gtk::Align::Center);
+    loading_message.set_halign(gtk::Align::Center);
     loading.append(&loading_message);
     body.append(&loading);
+    let retry = gtk::Button::new();
+    retry.set_visible(false);
+    body.append(&retry);
     let status = home_label("", "dim-label");
     status.set_visible(false);
     status.set_max_width_chars(76);
@@ -1455,79 +1521,120 @@ fn show_addons(
         loading.downgrade(),
         spinner.downgrade(),
     );
-    background(
-        move || worker().and_then(|runner| store::addons(&runner, category)),
-        move |result| {
-            let (Some(status), Some(region), Some(loading), Some(spinner)) = (
+    let load = Rc::new({
+        let retry = retry.downgrade();
+        move || {
+            let (
+                Some(status_widget),
+                Some(region_widget),
+                Some(loading_widget),
+                Some(spinner_widget),
+            ) = (
                 status.upgrade(),
                 region.upgrade(),
                 loading.upgrade(),
                 spinner.upgrade(),
-            ) else {
+            )
+            else {
                 return;
             };
-            spinner.stop();
-            loading.set_visible(false);
-            match result {
-                Ok((addons, partial)) => {
-                    if partial {
-                        status.set_text(tr(
-                            "Some repositories could not be reached; showing available add-ons.",
-                        ));
-                        status.set_visible(true);
-                    } else if addons.is_empty() {
-                        status.set_text(tr("No Flatpak add-ons found in this category."));
-                        status.set_visible(true);
-                    } else {
-                        status.set_text(tr("Preparing the add-on list…"));
-                        status.set_visible(true);
-                    }
-                    if addons.is_empty() {
+            loading_widget.set_visible(true);
+            spinner_widget.start();
+            status_widget.set_visible(false);
+            region_widget.remove_all();
+            let retry = retry.clone();
+            let (owner, status, region, loading, spinner) = (
+                owner.clone(),
+                status.clone(),
+                region.clone(),
+                loading.clone(),
+                spinner.clone(),
+            );
+            background(
+                move || worker().and_then(|runner| store::addons(&runner, category)),
+                move |result| {
+                    let (Some(status), Some(region), Some(loading), Some(spinner)) = (
+                        status.upgrade(),
+                        region.upgrade(),
+                        loading.upgrade(),
+                        spinner.upgrade(),
+                    ) else {
                         return;
-                    }
-                    let mut grouped = std::collections::BTreeMap::new();
-                    for addon in addons {
-                        grouped
-                            .entry((
-                                addon.name.clone(),
-                                addon.reference.clone(),
-                                addon.remote.name.clone(),
-                                addon.remote.url.clone(),
-                            ))
-                            .or_insert_with(Vec::new)
-                            .push(addon);
-                    }
-                    let mut addons = grouped.into_values();
-                    let owner = owner.clone();
-                    let status = status.downgrade();
-                    let region = region.downgrade();
-                    glib::idle_add_local(move || {
-                        let (Some(status), Some(region)) = (status.upgrade(), region.upgrade())
-                        else {
-                            return glib::ControlFlow::Break;
-                        };
-                        for _ in 0..16 {
-                            let Some(addon_group) = addons.next() else {
-                                status.set_visible(partial);
-                                if partial {
-                                    status.set_text(tr(
-                                        "Some repositories could not be reached; showing available add-ons.",
-                                    ));
+                    };
+                    match result {
+                        Ok((addons, partial)) => {
+                            spinner.stop();
+                            if partial {
+                                status.set_text(tr(
+                                    "Some repositories could not be reached; showing available add-ons.",
+                                ));
+                                status.set_visible(true);
+                            } else if addons.is_empty() {
+                                status.set_text(tr("No Flatpak add-ons found in this category."));
+                                status.set_visible(true);
+                            } else {
+                                status.set_text(tr("Preparing the add-on list…"));
+                                status.set_visible(true);
+                            }
+                            if addons.is_empty() {
+                                loading.set_visible(false);
+                                return;
+                            }
+                            let mut grouped = std::collections::BTreeMap::new();
+                            for addon in addons {
+                                grouped
+                                    .entry((
+                                        addon.name.clone(),
+                                        addon.reference.clone(),
+                                        addon.remote.name.clone(),
+                                        addon.remote.url.clone(),
+                                    ))
+                                    .or_insert_with(Vec::new)
+                                    .push(addon);
+                            }
+                            let mut addons = grouped.into_values();
+                            let owner = owner.clone();
+                            let status = status.downgrade();
+                            let region = region.downgrade();
+                            let loading = loading.downgrade();
+                            glib::idle_add_local(move || {
+                                let (Some(status), Some(region), Some(loading)) =
+                                    (status.upgrade(), region.upgrade(), loading.upgrade())
+                                else {
+                                    return glib::ControlFlow::Break;
+                                };
+                                for _ in 0..16 {
+                                    let Some(addon_group) = addons.next() else {
+                                        loading.set_visible(false);
+                                        status.set_visible(partial);
+                                        if partial {
+                                            status.set_text(tr(
+                                                "Some repositories could not be reached; showing available add-ons.",
+                                            ));
+                                        }
+                                        return glib::ControlFlow::Break;
+                                    };
+                                    region.append(&addon_row(&owner, icon, addon_group));
                                 }
-                                return glib::ControlFlow::Break;
-                            };
-                            region.append(&addon_row(&owner, icon, addon_group));
+                                glib::ControlFlow::Continue
+                            });
                         }
-                        glib::ControlFlow::Continue
-                    });
-                }
-                Err(error) => {
-                    status.set_text(&error.to_string());
-                    status.set_visible(true);
-                }
-            }
-        },
-    );
+                        Err(error) => {
+                            status.set_tooltip_text(Some(&error.to_string()));
+                            loading.set_visible(true);
+                            spinner.start();
+                            if let Some(retry) = retry.upgrade() {
+                                schedule_category_retry(&retry);
+                            }
+                        }
+                    }
+                },
+            );
+        }
+    });
+    let load_on_retry = load.clone();
+    retry.connect_clicked(move |_| load_on_retry());
+    load();
 }
 
 fn addon_row(
@@ -1806,14 +1913,40 @@ fn show_collection(
     section.set_margin_bottom(18);
     section.set_margin_start(18);
     section.set_margin_end(18);
+    section.set_vexpand(true);
+    let loading = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    loading.set_halign(gtk::Align::Center);
+    loading.set_valign(gtk::Align::Center);
+    loading.set_vexpand(true);
+    loading.set_size_request(-1, 480);
+    let spinner = gtk::Spinner::new();
+    spinner.set_size_request(36, 36);
+    spinner.set_halign(gtk::Align::Center);
+    spinner.start();
+    loading.append(&spinner);
+    let loading_status = home_label(tr("Loading apps…"), "title-3");
+    loading_status.set_halign(gtk::Align::Center);
+    loading.append(&loading_status);
+    section.append(&loading);
     let tiles = discovery_grid();
+    tiles.set_visible(false);
+    section.append(&tiles);
+    let next_loading = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    next_loading.set_halign(gtk::Align::Center);
+    let next_spinner = gtk::Spinner::new();
+    next_spinner.set_size_request(20, 20);
+    next_spinner.start();
+    next_loading.append(&next_spinner);
+    next_loading.append(&home_label(tr("Loading more apps…"), "dim-label"));
+    next_loading.set_visible(false);
+    section.append(&next_loading);
     let status = home_label("", "dim-label");
+    status.set_visible(false);
     section.append(&status);
     let retry = text_button(tr("Try again"));
     retry.set_halign(gtk::Align::Start);
     retry.set_visible(false);
     section.append(&retry);
-    section.append(&tiles);
     let clamp = adw::Clamp::builder()
         .maximum_size(1180)
         .child(&section)
@@ -1821,6 +1954,7 @@ fn show_collection(
     let scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .vexpand(true)
         .child(&clamp)
         .build();
     toolbar.set_content(Some(&scroll));
@@ -1831,7 +1965,13 @@ fn show_collection(
     let busy = Rc::new(Cell::new(false));
     let failed_page = Rc::new(Cell::new(None));
     let load = Rc::new({
-        let (tiles, status, retry) = (tiles.downgrade(), status.downgrade(), retry.downgrade());
+        let (tiles, status, retry, loading, next_loading) = (
+            tiles.downgrade(),
+            status.downgrade(),
+            retry.downgrade(),
+            loading.downgrade(),
+            next_loading.downgrade(),
+        );
         let window = window.downgrade();
         let remote = remote.clone();
         let page = page.clone();
@@ -1845,16 +1985,28 @@ fn show_collection(
             if number > 1 && !has_next.get() {
                 return;
             }
-            let (Some(tiles), Some(status), Some(retry)) =
-                (tiles.upgrade(), status.upgrade(), retry.upgrade())
-            else {
+            let (Some(tiles), Some(status), Some(retry), Some(loading), Some(next_loading)) = (
+                tiles.upgrade(),
+                status.upgrade(),
+                retry.upgrade(),
+                loading.upgrade(),
+                next_loading.upgrade(),
+            ) else {
                 return;
             };
             busy.set(true);
             failed_page.set(None);
-            retry.set_visible(false);
-            status.set_visible(true);
-            status.set_text(tr("Loading apps…"));
+            set_collection_load_state(
+                if number == 1 {
+                    CollectionLoadState::LoadingFirstPage
+                } else {
+                    CollectionLoadState::LoadingNextPage
+                },
+                &loading,
+                &next_loading,
+                &status,
+                &retry,
+            );
             let failed_page = failed_page.clone();
             let (window, remote, page, has_next, busy) = (
                 window.clone(),
@@ -1875,22 +2027,39 @@ fn show_collection(
                             has_next.set(result.has_next);
                             if number == 1 {
                                 tiles.remove_all();
+                                tiles.set_visible(true);
                             }
                             for (position, app) in result.apps.into_iter().enumerate() {
                                 let color = (number + position * 5) % APP_COLORS.len();
                                 tiles.append(&app_card(&window, remote.clone(), app, color));
                             }
-                            let empty = tiles.first_child().is_none();
-                            status.set_visible(empty);
-                            if empty {
-                                status.set_text(tr("No apps match this search."));
-                            }
+                            set_collection_load_state(
+                                if tiles.first_child().is_none() {
+                                    CollectionLoadState::Empty
+                                } else {
+                                    CollectionLoadState::Ready
+                                },
+                                &loading,
+                                &next_loading,
+                                &status,
+                                &retry,
+                            );
                         }
                         Err(error) => {
-                            status.set_text(tr("Could not load apps in this category."));
+                            set_collection_load_state(
+                                if number == 1 {
+                                    CollectionLoadState::LoadingFirstPage
+                                } else {
+                                    CollectionLoadState::LoadingNextPage
+                                },
+                                &loading,
+                                &next_loading,
+                                &status,
+                                &retry,
+                            );
                             status.set_tooltip_text(Some(&error.to_string()));
                             failed_page.set(Some(number));
-                            retry.set_visible(true);
+                            schedule_category_retry(&retry);
                         }
                     }
                 },
@@ -1920,6 +2089,43 @@ fn show_collection(
     window.set_title(Some(title));
     window.set_content(Some(&toolbar));
     load(1);
+}
+
+#[derive(Clone, Copy)]
+enum CollectionLoadState {
+    LoadingFirstPage,
+    LoadingNextPage,
+    Ready,
+    Empty,
+}
+
+fn set_collection_load_state(
+    state: CollectionLoadState,
+    loading: &gtk::Box,
+    next_loading: &gtk::Box,
+    status: &gtk::Label,
+    retry: &gtk::Button,
+) {
+    loading.set_visible(matches!(state, CollectionLoadState::LoadingFirstPage));
+    next_loading.set_visible(matches!(state, CollectionLoadState::LoadingNextPage));
+    status.set_visible(matches!(state, CollectionLoadState::Empty));
+    retry.set_visible(false);
+    if matches!(state, CollectionLoadState::Empty) {
+        status.set_text(tr("No apps match this search."));
+    }
+}
+
+fn schedule_category_retry(button: &gtk::Button) {
+    schedule_category_retry_after(button, Duration::from_secs(8));
+}
+
+fn schedule_category_retry_after(button: &gtk::Button, delay: Duration) {
+    let button = button.downgrade();
+    glib::timeout_add_local_once(delay, move || {
+        if let Some(button) = button.upgrade() {
+            button.emit_clicked();
+        }
+    });
 }
 
 fn load_daily_feature(
