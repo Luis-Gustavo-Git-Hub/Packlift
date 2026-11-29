@@ -2460,42 +2460,51 @@ fn flatpak_icon_file(record: &Value) -> Option<std::path::PathBuf> {
     let id = record["flatpak_app_id"]
         .as_str()
         .or_else(|| record["exports"][0]["icon"].as_str())?;
-    let mut icon_roots = Vec::new();
-    let mut desktop_roots = Vec::new();
     // Inside a Flatpak sandbox XDG_DATA_HOME points into this app's private
     // data directory. Use Packlift's host-aware data home to find the icons
     // exported by applications installed for the user.
-    let data_home = packlift::system::data_home();
-    let user_flatpak = data_home.join("flatpak");
-    icon_roots.push(user_flatpak.join("exports/share/icons/hicolor"));
-    desktop_roots.push(user_flatpak.join("exports/share/applications"));
+    let user_flatpak = packlift::system::data_home().join("flatpak");
     let system_flatpak = Path::new("/var/lib/flatpak");
-    icon_roots.push(system_flatpak.join("exports/share/icons/hicolor"));
-    desktop_roots.push(system_flatpak.join("exports/share/applications"));
-    if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
-        for path in std::env::split_paths(&data_dirs) {
-            let exports = path.join("flatpak/exports/share");
-            icon_roots.push(exports.join("icons/hicolor"));
-            desktop_roots.push(exports.join("applications"));
-        }
-    }
-    if let Some((_, arch, branch)) = record["target"].as_str().and_then(|target| {
-        let mut parts = target.split('/');
-        Some((parts.next()?, parts.next()?, parts.next()?))
-    }) {
-        for installation in [user_flatpak, system_flatpak.to_path_buf()] {
-            let app = installation
+    let installations = if record["flatpak_scope"] == "user" {
+        [user_flatpak.as_path(), system_flatpak]
+    } else {
+        [system_flatpak, user_flatpak.as_path()]
+    };
+    installations
+        .into_iter()
+        .find_map(|installation| installed_flatpak_icon(record, id, installation))
+        .or_else(|| {
+            let data_dirs = std::env::var_os("XDG_DATA_DIRS")?;
+            std::env::split_paths(&data_dirs)
+                .find_map(|path| installed_flatpak_icon(record, id, &path.join("flatpak")))
+        })
+}
+
+fn installed_flatpak_icon(
+    record: &Value,
+    id: &str,
+    installation: &Path,
+) -> Option<std::path::PathBuf> {
+    let mut icon_roots = Vec::new();
+    let mut desktop_roots = Vec::new();
+    if let Some(target) = record["target"].as_str() {
+        let parts: Vec<_> = target.split('/').collect();
+        if let [_, arch, branch] = parts.as_slice() {
+            let deployment = installation
                 .join("app")
                 .join(id)
                 .join(arch)
                 .join(branch)
                 .join("active");
-            icon_roots.push(app.join("files/share/icons/hicolor"));
-            icon_roots.push(app.join("export/share/icons/hicolor"));
-            desktop_roots.push(app.join("files/share/applications"));
-            desktop_roots.push(app.join("export/share/applications"));
+            icon_roots.push(deployment.join("export/share/icons/hicolor"));
+            icon_roots.push(deployment.join("files/share/icons/hicolor"));
+            desktop_roots.push(deployment.join("files/share/applications"));
+            desktop_roots.push(deployment.join("export/share/applications"));
         }
     }
+    let exports = installation.join("exports/share");
+    icon_roots.push(exports.join("icons/hicolor"));
+    desktop_roots.push(exports.join("applications"));
     find_flatpak_icon_for_app(id, &desktop_roots, &icon_roots)
 }
 
@@ -2504,15 +2513,16 @@ fn find_flatpak_icon_for_app(
     desktop_roots: &[std::path::PathBuf],
     icon_roots: &[std::path::PathBuf],
 ) -> Option<std::path::PathBuf> {
-    let mut icon_names = vec![id.to_owned()];
+    let mut icon_names = Vec::new();
     for root in desktop_roots {
         let desktop_file = root.join(format!("{id}.desktop"));
         if let Some(icon_name) = desktop_icon_name(&desktop_file) {
             if !icon_names.contains(&icon_name) {
-                icon_names.insert(0, icon_name);
+                icon_names.push(icon_name);
             }
         }
     }
+    icon_names.push(id.to_owned());
     icon_names
         .iter()
         .find_map(|name| find_flatpak_icon(name, icon_roots))
@@ -2654,6 +2664,43 @@ fn flatpak_icon_lookup_uses_icon_name_from_desktop_file() {
         ),
         Some(icon)
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn flatpak_icon_uses_artwork_from_the_installed_branch() {
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!(
+        "packlift-flatpak-deployment-icon-{}",
+        std::process::id()
+    ));
+    let id = "org.example.Editor";
+    let target = format!("{id}/x86_64/beta");
+    let share = root.join("app").join(&target).join("active/files/share");
+    let desktop_dir = share.join("applications");
+    fs::create_dir_all(&desktop_dir).unwrap();
+    fs::write(
+        desktop_dir.join(format!("{id}.desktop")),
+        "[Desktop Entry]\nName=Editor\nIcon=editor-beta\n",
+    )
+    .unwrap();
+    let icon = share.join("icons/hicolor/256x256/apps/editor-beta.png");
+    fs::create_dir_all(icon.parent().unwrap()).unwrap();
+    fs::write(
+        &icon,
+        include_bytes!("../data/io.github.luis_gustavo_git_hub.Packlift.png"),
+    )
+    .unwrap();
+    let exported = root.join("exports/share/icons/hicolor/256x256/apps");
+    fs::create_dir_all(&exported).unwrap();
+    fs::write(exported.join(format!("{id}.png")), b"other branch").unwrap();
+
+    let record = serde_json::json!({"target": target});
+    let resolved = installed_flatpak_icon(&record, id, &root).unwrap();
+    assert_eq!(resolved, icon);
+    assert!(gtk::gdk::Texture::from_file(&gio::File::for_path(resolved)).is_ok());
     fs::remove_dir_all(root).unwrap();
 }
 

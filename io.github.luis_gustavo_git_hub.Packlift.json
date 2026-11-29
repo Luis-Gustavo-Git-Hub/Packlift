@@ -14,7 +14,11 @@
     "--talk-name=org.kde.StatusNotifierWatcher",
     "--filesystem=home",
     "--filesystem=xdg-data/applications:create",
-    "--filesystem=xdg-data/icons:create"
+    "--filesystem=xdg-data/icons:create",
+    "--filesystem=xdg-data/flatpak/app:ro",
+    "--filesystem=xdg-data/flatpak/exports:ro",
+    "--filesystem=/var/lib/flatpak/app:ro",
+    "--filesystem=/var/lib/flatpak/exports:ro"
   ],
   "cleanup": [
     "/include",

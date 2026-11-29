@@ -1627,20 +1627,17 @@ fi"#
                 "This local package format is not available in the Rust build yet.".into(),
             ));
         };
-        let icon = if let Some(ref icon_path) = package.icon {
-            let ext = icon_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("png");
-            let target_icon = directory.join(format!("icon.{}", ext));
-            if fs::copy(icon_path, &target_icon).is_ok() {
-                target_icon.to_string_lossy().into_owned()
+        let icon_source = package.icon.clone().or_else(|| {
+            if matches!(package.kind.as_str(), "binary" | "tar") {
+                argv.last()
+                    .and_then(|target| find_binary_icon(Path::new(target)))
             } else {
-                write_fallback_icon(directory, identifier)?
+                None
             }
-        } else {
-            write_fallback_icon(directory, identifier)?
-        };
+        });
+        let icon = icon_source
+            .and_then(|source| copy_menu_icon(&source, directory, identifier).ok())
+            .map_or_else(|| write_fallback_icon(directory, identifier), Ok)?;
         let export = if sandbox_only {
             self.runner
                 .write("Registering the application in the sandbox library");
@@ -2005,9 +2002,13 @@ fi"#
         ) else {
             return Ok(());
         };
-        if desktop.parent() != Some(self.applications.as_path()) {
+        if !self.owns_menu_path(&desktop) {
             return Ok(());
         }
+        let Some(filename) = desktop.file_name() else {
+            return Ok(());
+        };
+        let desktop = self.applications.join(filename);
         let mut argv = arguments
             .iter()
             .filter_map(Value::as_str)
@@ -2038,6 +2039,7 @@ fi"#
 
         let game = app["game_shortcut"].as_bool() == Some(true);
         let entry = &mut app["exports"][0];
+        entry["desktop"] = json!(desktop);
         let source_icon = entry["icon"]
             .as_str()
             .unwrap_or("application-x-executable")
@@ -2094,6 +2096,15 @@ fi"#
         Ok(())
     }
 
+    fn owns_menu_path(&self, desktop: &Path) -> bool {
+        desktop.parent().is_some_and(|parent| {
+            parent == self.applications
+                || parent.canonicalize().is_ok_and(|directory| {
+                    self.applications.canonicalize().as_ref().ok() == Some(&directory)
+                })
+        })
+    }
+
     fn refresh_local_linux_icon(&self, app: &mut Value) -> Result<()> {
         let Some(identifier) = app["id"].as_str().map(str::to_owned) else {
             return Ok(());
@@ -2112,7 +2123,7 @@ fi"#
         let Some(desktop) = entry["desktop"].as_str().map(PathBuf::from) else {
             return Ok(());
         };
-        if desktop.parent() != Some(self.applications.as_path()) {
+        if !self.owns_menu_path(&desktop) {
             return Ok(());
         }
 
@@ -2130,24 +2141,21 @@ fi"#
             .and_then(find_binary_icon)
             .or_else(|| executable.as_deref().and_then(find_binary_icon));
         let current_icon = entry["icon"].as_str().unwrap_or_default();
-        let icon = if let Some(source) = discovered {
-            match copy_menu_icon(&source, &directory, &identifier) {
-                Ok(icon) => icon,
-                Err(error) => {
+        let icon = discovered.and_then(|source| {
+            copy_menu_icon(&source, &directory, &identifier)
+                .map_err(|error| {
                     self.runner
                         .write(&format!("Could not copy the icon for {app_name}: {error}"));
-                    write_fallback_icon(&directory, &identifier)?
-                }
-            }
-        } else if !current_icon.is_empty()
-            && current_icon != "application-x-executable"
-            && Path::new(current_icon).is_file()
-        {
+                })
+                .ok()
+        });
+        if let Some(icon) = icon {
+            entry["icon"] = json!(icon);
+        } else if Path::new(current_icon).is_file() {
             return Ok(());
         } else {
-            write_fallback_icon(&directory, &identifier)?
-        };
-        entry["icon"] = json!(icon);
+            entry["icon"] = json!(write_fallback_icon(&directory, &identifier)?);
+        }
         Ok(())
     }
 
@@ -5317,22 +5325,27 @@ fn find_binary_icon(binary: &Path) -> Option<PathBuf> {
     theme_roots.sort();
     theme_roots.dedup();
     let mut candidates = Vec::new();
-    for base in [stem, "icon", "logo", "game-icon", "app-icon"] {
-        for extension in ["png", "svg", "xpm", "webp", "jpg", "jpeg", "ico"] {
-            candidates.push(parent.join(format!("{base}.{extension}")));
-        }
-    }
-    for directory in [
+    let artwork_directories = [
+        "",
         "resources",
         "resources/app",
+        "resources/icons",
+        "assets",
+        "assets/icons",
         "share/icons",
         "icons",
+        "share/pixmaps",
+        "usr/share/pixmaps",
+        "usr/share/icons",
         "usr/share/icons/hicolor/256x256/apps",
         "usr/share/icons/hicolor/128x128/apps",
         "usr/share/icons/hicolor/scalable/apps",
-    ] {
-        for extension in ["png", "svg", "xpm", "webp", "jpg", "jpeg", "ico"] {
-            candidates.push(parent.join(directory).join(format!("icon.{extension}")));
+    ];
+    for base in [stem, "icon", "logo", "game-icon", "app-icon"] {
+        for directory in artwork_directories {
+            for extension in ["png", "svg", "xpm", "webp", "jpg", "jpeg", "ico"] {
+                candidates.push(parent.join(directory).join(format!("{base}.{extension}")));
+            }
         }
     }
 
@@ -5400,15 +5413,9 @@ fn find_binary_icon(binary: &Path) -> Option<PathBuf> {
             }
         } else {
             declared_icons.push(parent.join(icon_path));
-            for directory in [
-                "icons",
-                "share/icons",
-                "usr/share/icons",
-                "resources",
-                "resources/app",
-            ] {
+            for directory in artwork_directories {
                 let icon_parent = parent.join(directory);
-                if icon_path.extension().is_some() {
+                if extension.is_some() {
                     declared_icons.push(icon_parent.join(icon_path));
                 } else {
                     for extension in ["png", "svg", "xpm", "webp", "jpg", "jpeg", "ico"] {
@@ -6573,6 +6580,7 @@ mod tests {
     #[test]
     fn startup_replaces_old_generic_linux_menu_icons() {
         use super::{export_desktop, fs, json, Installer};
+        use std::os::unix::fs::symlink;
         use std::path::Path;
         use std::sync::Arc;
 
@@ -6587,13 +6595,15 @@ mod tests {
         let source_directory = root.join("Games/Totk");
         let applications = root.join("applications");
         fs::create_dir_all(&source_directory).unwrap();
+        fs::create_dir_all(&applications).unwrap();
+        let previous_applications_path = root.join("previous-applications-path");
+        symlink(&applications, &previous_applications_path).unwrap();
         let source = source_directory.join("totk");
-        let source_icon = source_directory.join("brand.svg");
+        let source_icon = source_directory.join("assets/icons/org.example.Totk.svg");
         fs::write(&source, b"\x7fELF").unwrap();
-        fs::write(&source_icon, "<svg/>").unwrap();
         fs::write(
             source_directory.join("totk.desktop"),
-            "[Desktop Entry]\nName=TOTK\nExec=totk\nIcon=brand\n",
+            "[Desktop Entry]\nName=TOTK\nExec=totk\nIcon=org.example.Totk\n",
         )
         .unwrap();
 
@@ -6605,7 +6615,7 @@ mod tests {
         .unwrap();
         let directory = installer.data.join("installed/totk");
         fs::create_dir_all(&directory).unwrap();
-        let desktop = applications.join("io.github.packlift.totk.desktop");
+        let desktop = previous_applications_path.join("io.github.packlift.totk.desktop");
         let argv = vec![
             "env".into(),
             "-C".into(),
@@ -6631,11 +6641,32 @@ mod tests {
             }))
             .unwrap();
 
+        let installer = Installer::new(
+            Arc::new(|_| {}),
+            Some(root.join("data")),
+            Some(applications.clone()),
+        )
+        .unwrap();
+        let repaired = &installer.registry.apps().unwrap()[0];
+        assert_eq!(
+            repaired["exports"][0]["desktop"],
+            json!(installer.applications.join(desktop.file_name().unwrap()))
+        );
+        let fallback = repaired["exports"][0]["icon"].as_str().unwrap();
+        assert_eq!(
+            fs::read(Path::new(fallback)).unwrap(),
+            crate::fallback_icons::icon_svg("totk")
+        );
+        assert!(fs::read_to_string(&desktop)
+            .unwrap()
+            .contains(&format!("Icon={fallback}\n")));
+
+        fs::create_dir_all(source_icon.parent().unwrap()).unwrap();
+        fs::write(&source_icon, "<svg/>").unwrap();
         installer.refresh_application_menu_entries();
         let repaired = &installer.registry.apps().unwrap()[0];
         let icon = repaired["exports"][0]["icon"].as_str().unwrap();
-        assert_ne!(icon, "application-x-executable");
-        assert!(Path::new(icon).is_file());
+        assert_eq!(fs::read(icon).unwrap(), b"<svg/>");
         assert!(fs::read_to_string(&desktop)
             .unwrap()
             .contains(&format!("Icon={icon}\n")));
