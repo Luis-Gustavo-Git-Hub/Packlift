@@ -335,6 +335,11 @@ Keep app data|Manter dados do app|Conservar los datos de la aplicación|Сохр
 Keep saved data and settings for a future installation.|Preserva os dados salvos e as configurações para uma instalação futura.|Conserva los datos guardados y la configuración para una instalación futura.|Сохраняет данные и настройки для будущей установки.|保留已保存的数据和设置，以便将来重新安装。
 Updates|Atualizações|Actualizaciones|Обновления|更新
 Update|Atualizar|Actualizar|Обновить|更新
+Update system|Atualizar sistema|Actualizar el sistema|Обновить систему|更新系统
+System is up to date.|O sistema está atualizado.|El sistema está actualizado.|Система обновлена.|系统已是最新版本。
+Looking for a new system version or package updates.|Buscando uma nova versão do sistema ou atualizações de pacotes.|||
+Preparing a new system deployment. A restart applies it.|Preparando a nova versão do sistema. Reinicie para aplicá-la.|||
+Downloading and applying system package updates.|Baixando e instalando atualizações dos pacotes do sistema.|||
 Check for updates|Verificar atualizações|Buscar actualizaciones|Проверить обновления|检查更新
 Waiting to check for updates.|Aguardando a verificação.|Esperando la comprobación.|Ожидание проверки обновлений.|等待检查更新。
 Checking for updates…|Verificando atualizações…|Buscando actualizaciones…|Проверка обновлений…|正在检查更新…

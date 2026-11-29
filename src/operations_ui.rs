@@ -1,18 +1,21 @@
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    fs,
+    path::Path,
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     time::Duration,
 };
 
 use adw::prelude::*;
+use fs2::FileExt;
 use packlift::{
     core::{PackliftError, Result},
-    system::{with_cancellation_token, LogHandler},
+    system::{packlift_data_dir, with_cancellation_token, LogHandler},
 };
 
 use crate::{home_label, i18n::tr, text_button};
@@ -53,6 +56,75 @@ thread_local! {
     static PENDING: RefCell<VecDeque<Pending>> = const { RefCell::new(VecDeque::new()) };
     static HISTORY: RefCell<Vec<Operation>> = const { RefCell::new(Vec::new()) };
     static LISTENERS: RefCell<Vec<(glib::WeakRef<gtk::Widget>, Rc<Changed>)>> = const { RefCell::new(Vec::new()) };
+    static BACKGROUND_SYSTEM_PROGRESS: Cell<Option<Progress>> = const { Cell::new(None) };
+    static BACKGROUND_WATCH_STARTED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn publish_background_system_update<T>(
+    log: LogHandler,
+    task: impl FnOnce(LogHandler) -> Result<T>,
+) -> Result<T> {
+    let data = packlift_data_dir();
+    fs::create_dir_all(&data)?;
+    let lock = open_system_progress_lock(&data)?;
+    FileExt::try_lock_exclusive(&lock)?;
+    let path = data.join("system-update.progress");
+    let _ = fs::remove_file(&path);
+    let write_lock = Mutex::new(());
+    task(Arc::new(move |line| {
+        log(line);
+        if system_progress(line).is_some() {
+            if let Ok(_guard) = write_lock.lock() {
+                let temporary = path.with_extension("tmp");
+                if fs::write(&temporary, line).is_ok() {
+                    let _ = fs::rename(temporary, &path);
+                }
+            }
+        }
+    }))
+}
+
+fn open_system_progress_lock(data: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data.join("system-update.lock"))
+}
+
+fn read_background_system_progress(data: &Path) -> Option<Progress> {
+    let lock = fs::File::open(data.join("system-update.lock")).ok()?;
+    if FileExt::try_lock_shared(&lock).err()?.kind() != std::io::ErrorKind::WouldBlock {
+        return None;
+    }
+    let progress = fs::read_to_string(data.join("system-update.progress"))
+        .ok()
+        .and_then(|line| system_progress(&line));
+    Some(progress.unwrap_or(Progress::PREPARING))
+}
+
+pub(super) fn background_system_update_running() -> bool {
+    BACKGROUND_SYSTEM_PROGRESS.with(|progress| progress.get().is_some())
+}
+
+pub(super) fn watch_background_system_update() {
+    if BACKGROUND_WATCH_STARTED.with(|started| started.replace(true)) {
+        return;
+    }
+    let data = packlift_data_dir();
+    let refresh = move || {
+        let progress = read_background_system_progress(&data);
+        let changed = BACKGROUND_SYSTEM_PROGRESS.with(|state| state.replace(progress) != progress);
+        if changed {
+            notify();
+        }
+    };
+    refresh();
+    glib::timeout_add_seconds_local(1, move || {
+        refresh();
+        glib::ControlFlow::Continue
+    });
 }
 
 pub(super) fn observe(widget: &impl IsA<gtk::Widget>, callback: impl Fn() + 'static) {
@@ -231,6 +303,9 @@ impl Progress {
 
 fn describe_progress(line: &str) -> Option<Progress> {
     let line = line.trim();
+    if let Some(progress) = system_progress(line) {
+        return Some(progress);
+    }
     // Flatpak's non-terminal output reports progress for one component at a time.
     for (verb, stage, explanation) in [
         (
@@ -369,6 +444,35 @@ fn describe_progress(line: &str) -> Option<Progress> {
     None
 }
 
+fn system_progress(line: &str) -> Option<Progress> {
+    let line = line.trim();
+    let (stage, explanation) = if line == "Checking for system updates" {
+        (
+            "Checking for system updates",
+            "Looking for a new system version or package updates.",
+        )
+    } else if line == "Staging the system update" {
+        (
+            "Staging the system update",
+            "Preparing a new system deployment. A restart applies it.",
+        )
+    } else if line == "Installing system updates" || line.starts_with("Percentage:") {
+        (
+            "Installing system updates",
+            "Downloading and applying system package updates.",
+        )
+    } else {
+        return None;
+    };
+    let percent = line
+        .strip_prefix("Percentage:")
+        .and_then(|value| value.trim().trim_end_matches('%').parse::<u8>().ok())
+        .filter(|value| *value <= 100);
+    Some(Progress {
+        percent,
+        ..Progress::stage(stage, explanation)
+    })
+}
 fn cancel(id: u64) {
     let pending = PENDING.with_borrow_mut(|queue| {
         let index = queue.iter().position(|entry| entry.id == id)?;
@@ -403,15 +507,29 @@ pub(super) fn cancel_queued(title: &str) {
 
 pub(super) fn panel() -> gtk::Box {
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    let background = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    background.add_css_class("packlift-update-section");
+    let title = tr("Automatic system updates");
+    background.append(&operation_title_label(title));
+    let background_card = RunningCard::new(&background, title);
+    panel.append(&background);
     let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
     panel.append(&list);
     let mut layout = None;
     let mut running = None;
     let weak = list.downgrade();
+    let background = background.downgrade();
     let refresh = move || {
         let Some(list) = weak.upgrade() else {
             return;
         };
+        let progress = BACKGROUND_SYSTEM_PROGRESS.with(Cell::get);
+        if let Some(background) = background.upgrade() {
+            background.set_visible(progress.is_some());
+            if let Some(progress) = progress {
+                background_card.update(progress);
+            }
+        }
         HISTORY.with_borrow(|history| {
             let active = history
                 .iter()
@@ -429,6 +547,7 @@ pub(super) fn panel() -> gtk::Box {
                 running = rebuild(&list, &entries);
                 layout = Some(next);
             }
+            list.set_visible(progress.is_none() || !entries.is_empty());
             if let (Some(widgets), Some(entry)) = (
                 &running,
                 entries.iter().find(|entry| entry.phase == Phase::Running),
@@ -517,9 +636,11 @@ impl RunningCard {
             );
         }
         if let Some(percent) = progress.percent {
-            details.push(
-                tr("{percent}% of this component").replace("{percent}", &percent.to_string()),
-            );
+            details.push(if progress.item.is_some() {
+                tr("{percent}% of this component").replace("{percent}", &percent.to_string())
+            } else {
+                format!("{percent}%")
+            });
             self.bar.set_fraction(f64::from(percent) / 100.0);
         }
         self.measurement.set_text(&details.join(" · "));
@@ -602,7 +723,7 @@ pub(super) fn active_count() -> usize {
             .iter()
             .filter(|entry| matches!(entry.phase, Phase::Running | Phase::Queued))
             .count()
-    })
+    }) + usize::from(background_system_update_running())
 }
 
 pub(super) fn attach_button(header: &adw::HeaderBar) {
@@ -631,6 +752,49 @@ fn operations_scroll(panel: &gtk::Box) -> gtk::ScrolledWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_progress_reports_stages_and_real_percentages() {
+        let checking = describe_progress("Checking for system updates").unwrap();
+        assert_eq!(checking.stage, "Checking for system updates");
+        assert_eq!(checking.percent, None);
+        let staging = describe_progress("Staging the system update").unwrap();
+        assert_eq!(staging.stage, "Staging the system update");
+        assert_eq!(staging.percent, None);
+        let installing = describe_progress("Percentage:\t42").unwrap();
+        assert_eq!(installing.stage, "Installing system updates");
+        assert_eq!(installing.percent, Some(42));
+        assert_eq!(describe_progress("Percentage: 101").unwrap().percent, None);
+    }
+
+    #[test]
+    fn background_system_update_is_visible_only_while_the_worker_holds_its_lock() {
+        let root =
+            std::env::temp_dir().join(format!("packlift-system-progress-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let lock = open_system_progress_lock(&root).unwrap();
+        assert_eq!(read_background_system_progress(&root), None);
+        FileExt::try_lock_exclusive(&lock).unwrap();
+        assert_eq!(
+            read_background_system_progress(&root),
+            Some(Progress::PREPARING)
+        );
+        fs::write(root.join("system-update.progress"), "Percentage: 42").unwrap();
+        let progress = read_background_system_progress(&root).unwrap();
+        assert_eq!(progress.percent, Some(42));
+        crate::with_gtk_test(move || {
+            BACKGROUND_SYSTEM_PROGRESS.with(|state| state.set(Some(progress)));
+            let operations = panel();
+            assert!(operations.first_child().unwrap().is_visible());
+            assert!(active_count() > 0);
+            BACKGROUND_SYSTEM_PROGRESS.with(|state| state.set(None));
+            notify();
+            assert!(!operations.first_child().unwrap().is_visible());
+        });
+        drop(lock);
+        assert_eq!(read_background_system_progress(&root), None);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn long_operation_titles_wrap_at_word_boundaries_in_a_wide_panel() {

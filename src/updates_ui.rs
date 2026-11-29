@@ -656,13 +656,13 @@ fn check_system(runner: &Runner) -> Result<Available> {
             tr("System update support is unavailable for this distribution.").into(),
         ));
     };
-    runner.write(tr("Checking for system updates"));
+    runner.write("Checking for system updates");
     let output = match updater {
         SystemUpdater::RpmOstree => runner.capture(
             &system_command(&[
                 "sh",
                 "-c",
-                "rpm-ostree upgrade --check; result=$?; if test \"$result\" -eq 77; then exit 0; fi; exit \"$result\"",
+                "rpm-ostree upgrade --check; result=$?; if test \"$result\" -eq 77; then printf '%s\\n' 'No updates available'; exit 0; fi; exit \"$result\"",
             ]),
             false,
         )?,
@@ -674,7 +674,11 @@ fn check_system(runner: &Runner) -> Result<Available> {
                 true,
             )?;
             runner.capture(
-                &system_command(&["pkcon", "--noninteractive", "get-updates"]),
+                &system_command(&[
+                    "sh",
+                    "-c",
+                    "output=$(pkcon --noninteractive get-updates); result=$?; printf '%s\\n' \"$output\"; if test \"$result\" -eq 5; then case \"$output\" in *'There are no updates available at this time.'*) exit 0;; esac; fi; exit \"$result\"",
+                ]),
                 false,
             )?
         }
@@ -704,6 +708,8 @@ fn check_system(runner: &Runner) -> Result<Available> {
                     !line.is_empty()
                         && !line.starts_with("getting updates")
                         && !line.starts_with("finished")
+                        && !line.starts_with("status:")
+                        && !line.starts_with("percentage:")
                         && !line.starts_with("refreshing")
                         && !line.starts_with("loading")
                 })
@@ -846,13 +852,28 @@ fn apply_automatic_flatpaks(log: LogHandler) -> Result<()> {
     result
 }
 
-fn apply_due_update(source: Source, log: LogHandler) -> Result<()> {
+fn update_system(log: LogHandler, noninteractive: bool) -> Result<bool> {
+    let _operation = operation(&packlift_data_dir())?;
+    let runner = Runner::new(None, log)?;
+    let available = check_system(&runner)?;
+    record_last_check(Source::System, now_epoch());
+    if available.available {
+        if let Backend::System(updater) = available.backend {
+            install_system_update(&runner, updater, noninteractive)?;
+        }
+    }
+    Ok(available.available)
+}
+
+fn apply_due_update(source: Source, log: LogHandler, background: bool) -> Result<()> {
     match source {
         Source::System => {
-            let runner = Runner::new(None, log.clone())?;
-            let available = check_system(&runner)?;
-            if available.available {
-                apply_with_mode(&available.backend, log, true)?;
+            if background {
+                operations_ui::publish_background_system_update(log, |log| {
+                    update_system(log, true)
+                })?;
+            } else {
+                update_system(log, true)?;
             }
         }
         Source::Flatpaks => apply_automatic_flatpaks(log)?,
@@ -895,7 +916,11 @@ fn schedule_due_updates(app: &gtk::Application) {
         if battery && source != Source::Flatpaks {
             continue;
         }
-        if source == Source::System && BACKGROUND_SYSTEM_CHECK_RUNNING.with(Cell::get) {
+        if source == Source::System
+            && (BACKGROUND_SYSTEM_CHECK_RUNNING.with(Cell::get)
+                || operations_ui::background_system_update_running()
+                || operations_ui::has_active_title(tr("Updating system")))
+        {
             continue;
         }
         if matches!(source, Source::System | Source::Flatpaks) && !host_access_available() {
@@ -934,10 +959,11 @@ fn schedule_due_updates(app: &gtk::Application) {
             continue;
         }
         AUTO_RETRY.with_borrow_mut(|attempts| attempts.insert(source, Instant::now()));
+        let background = BACKGROUND_MODE_STARTED.with(Cell::get);
         operations_ui::submit(
             app,
             title,
-            move |log| apply_due_update(source, log).map(|_| None),
+            move |log| apply_due_update(source, log, background).map(|_| None),
             move |result| {
                 if source != Source::Flatpaks && result.is_ok() {
                     mark_update_installed(source);
@@ -1187,6 +1213,29 @@ fn check_all_flatpaks(runner: &Runner) -> Result<Available> {
     })
 }
 
+fn install_system_update(
+    runner: &Runner,
+    updater: SystemUpdater,
+    noninteractive: bool,
+) -> Result<()> {
+    let args = match updater {
+        SystemUpdater::RpmOstree => {
+            runner.write("Staging the system update");
+            system_command(&["rpm-ostree", "upgrade"])
+        }
+        SystemUpdater::PackageKit => {
+            runner.write("Installing system updates");
+            if noninteractive {
+                system_command(&["pkcon", "--noninteractive", "update-system"])
+            } else {
+                system_command(&["pkcon", "update-system"])
+            }
+        }
+    };
+    runner.run(&args, false, true, true)?;
+    Ok(())
+}
+
 fn apply(backend: &Backend, log: LogHandler) -> Result<()> {
     apply_with_mode(backend, log, false)
 }
@@ -1195,24 +1244,7 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
     let _operation = operation(&packlift_data_dir())?;
     let runner = Runner::new(None, log)?;
     match backend {
-        Backend::System(SystemUpdater::RpmOstree) => {
-            runner.write(tr("Staging the system update"));
-            runner.run(
-                &system_command(&["rpm-ostree", "upgrade"]),
-                false,
-                true,
-                true,
-            )?;
-        }
-        Backend::System(SystemUpdater::PackageKit) => {
-            runner.write(tr("Installing system updates"));
-            let args = if noninteractive {
-                system_command(&["pkcon", "--noninteractive", "update-system"])
-            } else {
-                system_command(&["pkcon", "update-system"])
-            };
-            runner.run(&args, false, true, true)?;
-        }
+        Backend::System(updater) => install_system_update(&runner, *updater, noninteractive)?,
         Backend::Flatpaks(groups) => flatpak::install_updates(&runner, groups, noninteractive)?,
         Backend::AppImages(updater, paths) => {
             let registry = packlift::system::Registry::new(&runner.data)?;
@@ -1805,7 +1837,11 @@ impl Section {
         let warning = home_label("", "dim-label");
         warning.set_visible(false);
         group.append(&warning);
-        let update = text_button(tr("Update"));
+        let update = text_button(if source == Source::System {
+            tr("Update system")
+        } else {
+            tr("Update")
+        });
         update.add_css_class("suggested-action");
         update.set_halign(gtk::Align::Fill);
         update.set_hexpand(true);
@@ -1836,6 +1872,22 @@ impl Section {
             };
             section.start_update(&app);
         });
+        if source == Source::System {
+            let weak = Rc::downgrade(&section);
+            let background = Cell::new(operations_ui::background_system_update_running());
+            operations_ui::observe(&section.update, move || {
+                if let Some(section) = weak.upgrade() {
+                    section
+                        .update
+                        .set_sensitive(!section.busy.get() && !system_update_running());
+                    let running = operations_ui::background_system_update_running();
+                    if background.replace(running) && !running {
+                        invalidate_check(Source::System);
+                        section.refresh();
+                    }
+                }
+            });
+        }
         section
     }
 
@@ -1972,7 +2024,7 @@ impl Section {
                         Source::Flatpaks => tr("Updates available").to_owned(),
                     }
                 } else if self.source == Source::System {
-                    String::new()
+                    tr("System is up to date.").to_owned()
                 } else if partial {
                     tr("Update check incomplete").to_owned()
                 } else if matches!(self.source, Source::AppImages) && result.supported > 0 {
@@ -1984,7 +2036,7 @@ impl Section {
                 };
                 self.status.set_text(&status);
                 self.status
-                    .set_visible(result.available || partial || self.source == Source::AppImages);
+                    .set_visible(result.available || partial || self.source != Source::Flatpaks);
                 let mut lines = result.packages.iter().take(8).cloned().collect::<Vec<_>>();
                 if result.packages.len() > 8 {
                     lines.push(
@@ -1995,7 +2047,11 @@ impl Section {
                 self.details.set_text(&lines.join("\n"));
                 self.details
                     .set_visible(!lines.is_empty() && matches!(self.source, Source::AppImages));
-                self.update.set_visible(result.available);
+                self.update
+                    .set_visible(result.available || self.source == Source::System);
+                if self.source == Source::System {
+                    self.update.set_sensitive(!system_update_running());
+                }
                 self.last_checked
                     .set_visible(!(self.source == Source::System && result.available));
             }
@@ -2016,12 +2072,15 @@ impl Section {
         };
         if operations_ui::has_active_title(title)
             || operations_ui::has_active_title(self.source.auto_title())
+            || (self.source == Source::System && operations_ui::background_system_update_running())
         {
             return;
         }
-        let Some(backend) = self.backend.borrow().clone() else {
+        let source = self.source;
+        let backend = self.backend.borrow().clone();
+        if backend.is_none() && source != Source::System {
             return;
-        };
+        }
         if self.busy.replace(true) {
             return;
         }
@@ -2032,33 +2091,48 @@ impl Section {
         operations_ui::submit(
             app,
             title,
-            move |log| apply(&backend, log).map(|_| None),
-            move |result| {
-                if let Err(error) = result {
-                    completed.status.set_text(&error.to_string());
+            move |log| {
+                if source == Source::System {
+                    update_system(log, false).map(|updated| Some(serde_json::json!(updated)))
+                } else if let Some(backend) = backend {
+                    apply(&backend, log).map(|_| None)
                 } else {
+                    Ok(None)
+                }
+            },
+            move |result| match result {
+                Ok(value) => {
                     *completed.backend.borrow_mut() = None;
                     if completed.source == Source::Flatpaks {
                         edit_update_state(|state| {
                             state["flatpak_auto_error"] = serde_json::Value::Null
                         });
                     }
-                    mark_update_installed(completed.source);
+                    if value != Some(serde_json::Value::Bool(false)) {
+                        mark_update_installed(completed.source);
+                    }
                     invalidate_check(completed.source);
                 }
+                Err(error) => completed.status.set_text(&error.to_string()),
             },
             move || {
                 released.busy.set(false);
                 released.update.set_sensitive(true);
-                if released.backend.borrow().is_none() {
+                if released.status.text() == tr("Applying updates…") {
                     released.refresh();
-                    refresh_visible_sections();
-                } else if released.status.text() == tr("Applying updates…") {
-                    released.refresh();
+                    if released.backend.borrow().is_none() {
+                        refresh_visible_sections();
+                    }
                 }
             },
         );
     }
+}
+
+fn system_update_running() -> bool {
+    operations_ui::background_system_update_running()
+        || operations_ui::has_active_title(tr("Updating system"))
+        || operations_ui::has_active_title(Source::System.auto_title())
 }
 
 fn automatic_preferences(source: Source) -> gtk::Box {
@@ -2335,6 +2409,7 @@ pub(super) fn attach(
     );
     let sections = [system, flatpaks, appimages];
     register_update_sections(&sections);
+    operations_ui::watch_background_system_update();
     ensure_auto_check_timer();
     let scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -2436,6 +2511,31 @@ mod flatpak_update_tests {
         assert_eq!(state["flatpak_last_attempt"], 3);
         assert_eq!(state["flatpak_interval_days"], 7);
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn system_update_button_is_available_even_if_the_last_check_found_nothing() {
+        crate::with_gtk_test(|| {
+            let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let window = adw::ApplicationWindow::builder().build();
+            let section = Section::new(Source::System, "", "", &panel, &window);
+            section.show_result(
+                &Ok(Available {
+                    available: false,
+                    backend: Backend::System(SystemUpdater::RpmOstree),
+                    packages: vec![],
+                    runtime_updates: 0,
+                    failed_remotes: vec![],
+                    unsupported: 0,
+                    supported: 1,
+                }),
+                "Checked",
+            );
+            assert_eq!(section.update.label().as_deref(), Some(tr("Update system")));
+            assert!(section.update.is_visible());
+            assert!(section.update.is_sensitive());
+            assert_eq!(section.status.text(), tr("System is up to date."));
+        });
     }
 
     #[test]
