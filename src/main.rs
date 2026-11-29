@@ -501,7 +501,7 @@ fn populate_library(
             let rows: Vec<_> = records
                 .into_iter()
                 .map(|record| {
-                    let row = library_row(&record);
+                    let (row, row_icon) = library_row(&record);
                     let searchable = format!(
                         "{} {} {}",
                         row.title(),
@@ -511,7 +511,12 @@ fn populate_library(
                     .to_lowercase();
                     row.set_activatable(true);
                     list.append(&row);
-                    (row, searchable, Rc::new(RefCell::new(record)))
+                    (
+                        row,
+                        row_icon.downgrade(),
+                        searchable,
+                        Rc::new(RefCell::new(record)),
+                    )
                 })
                 .collect();
             let rows = Rc::new(rows);
@@ -560,7 +565,9 @@ fn populate_library(
             let detail_window = window.downgrade();
             let selected_rows = rows
                 .iter()
-                .map(|(row, _, record)| (row.downgrade(), record.clone()))
+                .map(|(row, row_icon, _, record)| {
+                    (row.downgrade(), row_icon.clone(), record.clone())
+                })
                 .collect::<Vec<_>>();
             let scroll = detail_scroll.downgrade();
             list.connect_row_selected(move |_, selected| {
@@ -577,7 +584,7 @@ fn populate_library(
                     return;
                 };
                 let index = selected.index();
-                let Some((row, record)) = usize::try_from(index)
+                let Some((row, row_icon, record)) = usize::try_from(index)
                     .ok()
                     .and_then(|index| selected_rows.get(index))
                 else {
@@ -586,14 +593,15 @@ fn populate_library(
                 let Some(window) = detail_window.upgrade() else {
                     return;
                 };
-                let detail = library_detail(record, row.clone(), &detail_app, &window);
+                let detail =
+                    library_detail(record, row.clone(), row_icon.clone(), &detail_app, &window);
                 let clamp = adw::Clamp::builder()
                     .maximum_size(1000)
                     .child(&detail)
                     .build();
                 details.append(&clamp);
             });
-            if let Some((first, _, _)) = rows.first() {
+            if let Some((first, _, _, _)) = rows.first() {
                 list.select_row(Some(first));
             }
 
@@ -608,7 +616,7 @@ fn populate_library(
                     .unwrap_or(&LIBRARY_FILTERS[0])
                     .1;
                 let mut matches = false;
-                for (row, searchable, record) in rows.iter() {
+                for (row, _, searchable, record) in rows.iter() {
                     let record = record.borrow();
                     let visible = (searchable.contains(&query)
                         || row
@@ -623,8 +631,8 @@ fn populate_library(
                 if !list.selected_row().is_some_and(|row| row.is_visible()) {
                     list.select_row(
                         rows.iter()
-                            .find(|(row, _, _)| row.is_visible())
-                            .map(|(row, _, _)| row.upcast_ref::<gtk::ListBoxRow>()),
+                            .find(|(row, _, _, _)| row.is_visible())
+                            .map(|(row, _, _, _)| row.upcast_ref::<gtk::ListBoxRow>()),
                     );
                 }
             });
@@ -871,7 +879,7 @@ fn library_subtitle(record: &Value) -> String {
     }
 }
 
-fn library_row(record: &Value) -> adw::ActionRow {
+fn library_row(record: &Value) -> (adw::ActionRow, gtk::Image) {
     let name = record["name"].as_str().unwrap_or(tr("Program"));
     let subtitle = library_subtitle(record);
     let row = adw::ActionRow::builder()
@@ -881,9 +889,10 @@ fn library_row(record: &Value) -> adw::ActionRow {
         .title_lines(1)
         .subtitle_lines(2)
         .build();
-    row.add_prefix(&record_image(record, 42));
+    let icon = record_image(record, 42);
+    row.add_prefix(&icon);
 
-    row
+    (row, icon)
 }
 
 fn library_actions(
@@ -1087,6 +1096,7 @@ fn library_actions(
 fn library_detail(
     current: &Rc<RefCell<Value>>,
     row: glib::WeakRef<adw::ActionRow>,
+    row_icon: glib::WeakRef<gtk::Image>,
     app: &adw::Application,
     window: &adw::ApplicationWindow,
 ) -> gtk::Box {
@@ -1112,6 +1122,7 @@ fn library_detail(
     hero.add_css_class("packlift-library-detail-hero");
     hero.set_valign(gtk::Align::Center);
     let icon = record_image(&record, 92);
+    let detail_icon = icon.downgrade();
     icon.set_valign(gtk::Align::Center);
     hero.append(&icon);
     let identity = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -1207,7 +1218,12 @@ fn library_detail(
         }
         "local" if record["sandbox_only"] != true => {
             if let Some(id) = record["id"].as_str() {
-                settings.append(&menu_shortcut_repair(id));
+                settings.append(&menu_shortcut_repair(
+                    id,
+                    current.clone(),
+                    detail_icon.clone(),
+                    row_icon,
+                ));
             }
         }
         _ => {
@@ -1221,7 +1237,12 @@ fn library_detail(
     content
 }
 
-fn menu_shortcut_repair(id: &str) -> gtk::Box {
+fn menu_shortcut_repair(
+    id: &str,
+    current: Rc<RefCell<Value>>,
+    detail_icon: glib::WeakRef<gtk::Image>,
+    row_icon: glib::WeakRef<gtk::Image>,
+) -> gtk::Box {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let button = text_button(tr("Repair menu shortcut"));
     button.set_halign(gtk::Align::Start);
@@ -1229,10 +1250,14 @@ fn menu_shortcut_repair(id: &str) -> gtk::Box {
     status.set_visible(false);
     let app_id = id.to_owned();
     let status_ref = status.downgrade();
+    let current_ref = Rc::downgrade(&current);
     button.connect_clicked(move |button| {
         button.set_sensitive(false);
         let button = button.downgrade();
         let status_ref = status_ref.clone();
+        let current_ref = current_ref.clone();
+        let detail_icon = detail_icon.clone();
+        let row_icon = row_icon.clone();
         let app_id = app_id.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = gio::spawn_blocking(move || {
@@ -1244,7 +1269,18 @@ fn menu_shortcut_repair(id: &str) -> gtk::Box {
             }
             if let Some(status) = status_ref.upgrade() {
                 let message = match result {
-                    Ok(Ok(())) => tr("Menu shortcut updated.").to_owned(),
+                    Ok(Ok(record)) => {
+                        if let Some(current) = current_ref.upgrade() {
+                            *current.borrow_mut() = record.clone();
+                        }
+                        for image in [detail_icon.upgrade(), row_icon.upgrade()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            refresh_library_icon(&image, &record);
+                        }
+                        tr("Menu shortcut updated.").to_owned()
+                    }
                     Ok(Err(error)) => error.to_string(),
                     Err(_) => tr("Could not update the menu shortcut.").to_owned(),
                 };
@@ -2491,6 +2527,11 @@ fn record_image(record: &Value, size: i32) -> gtk::Image {
     image
 }
 
+fn refresh_library_icon(image: &gtk::Image, record: &Value) {
+    let replacement = record_image(record, image.pixel_size());
+    image.set_paintable(replacement.paintable().as_ref());
+}
+
 fn fallback_icon_image(identity: &str, size: i32) -> gtk::Image {
     let bytes = glib::Bytes::from_static(packlift::fallback_icons::icon_svg(identity));
     let image = gtk::gdk::Texture::from_bytes(&bytes)
@@ -3134,6 +3175,40 @@ fn with_gtk_test(test: impl FnOnce() + Send + std::panic::UnwindSafe + 'static) 
         return;
     }
     gtk::test_synced(test);
+}
+
+#[cfg(test)]
+#[test]
+fn repaired_library_icon_replaces_the_cached_sidebar_and_detail_image() {
+    with_gtk_test(|| {
+        let image = gtk::Image::new();
+        image.set_pixel_size(48);
+        let previous = packlift::fallback_icons::icon_svg("totk");
+        let previous = glib::Bytes::from_static(previous);
+        image.set_paintable(gtk::gdk::Texture::from_bytes(&previous).ok().as_ref());
+        let old_paintable = image.paintable().unwrap();
+
+        let icon_path = std::env::temp_dir().join(format!(
+            "packlift-library-icon-refresh-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(
+            &icon_path,
+            include_bytes!("../data/io.github.luis_gustavo_git_hub.Packlift.png"),
+        )
+        .unwrap();
+        let record = serde_json::json!({
+            "id": "totk",
+            "method": "local",
+            "exports": [{"icon": icon_path}],
+        });
+
+        refresh_library_icon(&image, &record);
+        let new_paintable = image.paintable().unwrap();
+        assert_ne!(old_paintable, new_paintable);
+        assert_eq!(new_paintable.intrinsic_width(), 256);
+        std::fs::remove_file(icon_path).unwrap();
+    });
 }
 
 #[cfg(test)]

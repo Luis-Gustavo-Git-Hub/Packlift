@@ -2002,7 +2002,7 @@ fi"#
         }
     }
 
-    pub fn repair_local_menu_shortcut(&self, id: &str) -> Result<()> {
+    pub fn repair_local_menu_shortcut(&self, id: &str) -> Result<Value> {
         if !host_access_available() {
             return Err(PackliftError::HostAccessRequired);
         }
@@ -2035,7 +2035,8 @@ fi"#
                 "The menu icon could not be saved.".into(),
             ));
         }
-        self.registry.save(&app)
+        self.registry.save(&app)?;
+        Ok(app)
     }
 
     fn sync_app_menu_entry(&self, app: &mut Value) -> Result<()> {
@@ -5582,6 +5583,30 @@ fn find_binary_icon_in(parent: &Path, stem: &str) -> Option<PathBuf> {
     }
     theme_roots.sort();
     theme_roots.dedup();
+    let mut desktop_directories = vec![
+        parent.to_path_buf(),
+        parent.join("share/applications"),
+        parent.join("usr/share/applications"),
+        crate::system::data_home().join("applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        PathBuf::from("/usr/share/applications"),
+    ];
+    if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+        desktop_directories.extend(
+            std::env::split_paths(&data_dirs).map(|directory| directory.join("applications")),
+        );
+    }
+    desktop_directories.sort();
+    desktop_directories.dedup();
+    find_binary_icon_in_dirs(parent, stem, &theme_roots, &desktop_directories)
+}
+
+fn find_binary_icon_in_dirs(
+    parent: &Path,
+    stem: &str,
+    theme_roots: &[PathBuf],
+    desktop_directories: &[PathBuf],
+) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     let artwork_directories = [
         "",
@@ -5607,20 +5632,8 @@ fn find_binary_icon_in(parent: &Path, stem: &str) -> Option<PathBuf> {
         }
     }
 
-    let mut desktop_files = vec![
-        parent.join(format!("{stem}.desktop")),
-        parent
-            .join("share/applications")
-            .join(format!("{stem}.desktop")),
-        parent
-            .join("usr/share/applications")
-            .join(format!("{stem}.desktop")),
-    ];
-    for directory in [
-        parent.to_path_buf(),
-        parent.join("share/applications"),
-        parent.join("usr/share/applications"),
-    ] {
+    let mut desktop_files = Vec::new();
+    for directory in desktop_directories {
         if let Ok(entries) = fs::read_dir(directory) {
             desktop_files.extend(
                 entries
@@ -5661,12 +5674,7 @@ fn find_binary_icon_in(parent: &Path, stem: &str) -> Option<PathBuf> {
                 .unwrap_or(&icon_name)
         };
         if icon_path.is_absolute() {
-            if icon_path.canonicalize().ok().is_some_and(|path| {
-                parent
-                    .canonicalize()
-                    .ok()
-                    .is_some_and(|base| path.starts_with(base))
-            }) {
+            if icon_path.is_file() {
                 declared_icons.push(icon_path.to_path_buf());
             }
         } else {
@@ -5694,7 +5702,7 @@ fn find_binary_icon_in(parent: &Path, stem: &str) -> Option<PathBuf> {
                 "24x24",
                 "16x16",
             ] {
-                for icon_root in &theme_roots {
+                for icon_root in theme_roots {
                     let icon_dir = icon_root.join(theme).join("apps");
                     if extension.is_some() {
                         declared_icons.push(icon_dir.join(icon_path.file_name()?));
@@ -6900,6 +6908,42 @@ mod tests {
         fs::write(&icon, "<svg/>").unwrap();
 
         assert_eq!(find_binary_icon(&binary), Some(icon));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_binary_finds_icon_from_installed_desktop_entry() {
+        use super::{find_binary_icon_in_dirs, fs};
+
+        let root = std::env::temp_dir().join(format!(
+            "packlift-installed-desktop-icon-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let binary_dir = root.join("package/bin");
+        let desktop_dir = root.join("host/applications");
+        let icon = root.join("host/icons/totk.png");
+        fs::create_dir_all(&binary_dir).unwrap();
+        fs::create_dir_all(&desktop_dir).unwrap();
+        fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        fs::write(binary_dir.join("totk"), b"ELF test binary").unwrap();
+        fs::write(&icon, b"PNG icon bytes").unwrap();
+        fs::write(
+            desktop_dir.join("totk.desktop"),
+            format!(
+                "[Desktop Entry]\nName=TOTK\nExec=/opt/games/totk\nIcon={}\n",
+                icon.display()
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            find_binary_icon_in_dirs(&binary_dir, "totk", &[], std::slice::from_ref(&desktop_dir),),
+            Some(icon)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

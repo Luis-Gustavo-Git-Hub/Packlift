@@ -954,7 +954,7 @@ impl StoreView {
                             .borrow()
                             .as_ref()
                             .is_some_and(CatalogSearch::is_explore)
-                        && view.list.children().len() > 24
+                        && flow_box_child_count(&view.list) > 24
                         && view.carousel.n_pages() < 4
                     {
                         let mut child = view.list.first_child();
@@ -1037,6 +1037,14 @@ fn discovery_grid() -> gtk::FlowBox {
         .row_spacing(10)
         .column_spacing(10)
         .build()
+}
+
+fn flow_box_child_count(list: &gtk::FlowBox) -> usize {
+    let mut count = 0;
+    while list.child_at_index(count).is_some() {
+        count += 1;
+    }
+    count as usize
 }
 
 fn store_category_tile(
