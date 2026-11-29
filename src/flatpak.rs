@@ -54,6 +54,31 @@ impl Access {
     }
 }
 
+pub fn filesystem_enabled(permissions: &str, path: &str) -> bool {
+    permissions
+        .lines()
+        .skip_while(|line| *line != "[Context]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .find_map(|line| line.strip_prefix("filesystems=").map(str::to_owned))
+        .and_then(|values| {
+            values
+                .split(';')
+                .filter(|value| !value.is_empty())
+                .filter_map(|value| {
+                    if value == path {
+                        Some(true)
+                    } else if value.strip_prefix('!') == Some(path) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+                .next_back()
+        })
+        .unwrap_or(false)
+}
+
 pub enum FileAccess {
     ReadWrite,
     ReadOnly,
@@ -296,5 +321,15 @@ mod tests {
         assert!(Access::Socket.enabled(input, "wayland"));
         assert!(!Access::Socket.enabled(input, "x11"));
         assert!(!Access::Device.enabled(input, "dri"));
+    }
+
+    #[test]
+    fn filesystem_switches_read_explicit_allow_and_deny_rules() {
+        let permissions =
+            "[Context]\nfilesystems=home;xdg-download;!xdg-download;host;\n[Other]\nfilesystems=!home;\n";
+        assert!(filesystem_enabled(permissions, "home"));
+        assert!(!filesystem_enabled(permissions, "xdg-download"));
+        assert!(filesystem_enabled(permissions, "host"));
+        assert!(!filesystem_enabled(permissions, "xdg-pictures"));
     }
 }

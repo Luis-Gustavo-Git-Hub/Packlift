@@ -1510,7 +1510,12 @@ fi"#
             ));
         }
         let directory = if package.kind == "appimage" {
-            appimage_install_directory(&self.data, &self.preferences().1, &identifier)?
+            appimage_install_directory(
+                &self.data,
+                &crate::system::home_dir(),
+                &self.preferences().1,
+                &identifier,
+            )?
         } else {
             self.data.join("installed").join(&identifier)
         };
@@ -1882,7 +1887,8 @@ fi"#
             &self.applications,
             &machine,
         );
-        wine.prefix = game_prefix(&self.data, &identifier, &wine.runtime)
+        let prefix_name = game_prefix_name(&package.name, &identifier);
+        wine.prefix = game_prefix(&self.data, &identifier, &prefix_name, &wine.runtime)
             .ok_or_else(|| PackliftError::Message("Invalid game identifier.".into()))?;
         wine.prepare()?;
         let identifier_path = self.data.join("games").join(&identifier);
@@ -1912,7 +1918,8 @@ fi"#
                 "desktop": export_path, "name": package.name, "icon": icon,
                 "argv": argv, "terminal": false, "wine_args": [package.path.to_string_lossy()]
             }], "method": "wine", "runtime": wine.runtime,
-            "game_shortcut": true, "isolated_prefix": true, "working_directory": app_dir
+            "game_shortcut": true, "isolated_prefix": true,
+            "game_prefix_name": prefix_name, "working_directory": app_dir
         });
         self.sync_app_menu_entry(&mut app)?;
         self.registry.save(&app)?;
@@ -2380,7 +2387,7 @@ fi"#
             wine.prefix = checked_setup_prefix(&self.data, id)
                 .ok_or_else(|| PackliftError::Message("Invalid program identifier.".into()))?;
         } else if isolated {
-            wine.prefix = game_prefix(&self.data, id, &wine.runtime)
+            wine.prefix = game_prefix_for_record(&self.data, &record, id, &wine.runtime)
                 .ok_or_else(|| PackliftError::Message("Invalid game identifier.".into()))?;
         }
         wine.extra_env = environment.clone();
@@ -2587,6 +2594,13 @@ fi"#
             ));
         }
         if delete_prefix {
+            for runtime in ["wine", "proton"] {
+                let mut scoped = app.clone();
+                scoped["runtime"] = json!(runtime);
+                if let Some(prefix) = registered_windows_prefix(&self.data, &scoped) {
+                    self.remove_managed_game_prefix(&prefix)?;
+                }
+            }
             self.remove_managed_directory(app, "games")?;
         }
         remove_exports(app, &self.applications, &self.data);
@@ -2777,6 +2791,28 @@ fi"#
             fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.file_type().is_dir());
         if owned_child && safe_parent && is_real_directory {
             fs::remove_dir_all(directory)?;
+        }
+        Ok(())
+    }
+
+    fn remove_managed_game_prefix(&self, prefix: &Path) -> Result<()> {
+        let expected = self.data.join("games");
+        let safe_parent = expected.canonicalize().is_ok_and(|parent| {
+            let direct = prefix.parent().and_then(|path| path.canonicalize().ok());
+            let nested = prefix
+                .parent()
+                .and_then(|path| path.parent())
+                .and_then(|path| path.canonicalize().ok());
+            direct.as_deref() == Some(parent.as_path())
+                || nested.as_deref() == Some(parent.as_path())
+        });
+        let is_real_directory =
+            fs::symlink_metadata(prefix).is_ok_and(|metadata| metadata.file_type().is_dir());
+        if safe_parent && is_real_directory {
+            fs::remove_dir_all(prefix)?;
+            if let Some(parent) = prefix.parent() {
+                let _ = fs::remove_dir(parent);
+            }
         }
         Ok(())
     }
@@ -3119,12 +3155,16 @@ pub fn managed_appimage_path(data: &Path, id: &str) -> Option<PathBuf> {
         .then(|| data.join("installed").join(id).join("program.AppImage"))
 }
 
-fn appimage_install_directory(data: &Path, configured: &str, id: &str) -> Result<PathBuf> {
-    let default = managed_appimage_path(data, id)
-        .and_then(|path| path.parent().map(Path::to_owned))
+fn appimage_install_directory(
+    data: &Path,
+    home: &Path,
+    configured: &str,
+    id: &str,
+) -> Result<PathBuf> {
+    managed_appimage_path(data, id)
         .ok_or_else(|| PackliftError::Message("Invalid AppImage identifier.".into()))?;
     if configured.is_empty() {
-        return Ok(default);
+        return Ok(home.join("AppImages").join("Packlift").join(id));
     }
     let folder = Path::new(configured);
     if !folder.is_absolute() || !folder.is_dir() {
@@ -3226,7 +3266,50 @@ fn shared_windows_prefix(data: &Path) -> PathBuf {
     data.join("wine/prefix")
 }
 
-fn game_prefix(data: &Path, id: &str, runtime: &str) -> Option<PathBuf> {
+fn game_prefix_name(name: &str, id: &str) -> String {
+    let mut slug = String::new();
+    let mut separator = false;
+    for character in name.chars().flat_map(char::to_lowercase) {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character);
+            separator = false;
+        } else if !slug.is_empty() && !separator {
+            slug.push('-');
+            separator = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "game" } else { slug };
+    let suffix = id.chars().take(8).collect::<String>();
+    format!("{slug}-{suffix}")
+}
+
+fn game_prefix(data: &Path, id: &str, name: &str, runtime: &str) -> Option<PathBuf> {
+    (id.len() == 20
+        && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+    .then(|| {
+        let runtime_folder = if runtime == "proton" {
+            "proton"
+        } else {
+            "wine"
+        };
+        data.join("games").join(name).join(runtime_folder)
+    })
+}
+
+fn game_prefix_for_record(data: &Path, record: &Value, id: &str, runtime: &str) -> Option<PathBuf> {
+    let prefix_name = record["game_prefix_name"].as_str();
+    if let Some(prefix_name) = prefix_name {
+        return game_prefix(data, id, prefix_name, runtime);
+    }
     (id.len() == 20 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| {
         let runtime_folder = if runtime == "proton" {
             "proton"
@@ -3242,7 +3325,12 @@ pub fn game_prefix_directory(data: &Path, record: &Value) -> Option<PathBuf> {
         return None;
     }
     if record["isolated_prefix"] == true {
-        return game_prefix(data, record["id"].as_str()?, record["runtime"].as_str()?);
+        return game_prefix_for_record(
+            data,
+            record,
+            record["id"].as_str()?,
+            record["runtime"].as_str()?,
+        );
     }
     Some(shared_windows_prefix(data))
 }
@@ -5469,12 +5557,13 @@ mod tests {
             ("proton".into(), folder.to_string_lossy().into())
         );
         assert_eq!(
-            appimage_install_directory(&installer.data, "", "12345678901234567890").unwrap(),
-            installer.data.join("installed/12345678901234567890")
+            appimage_install_directory(&installer.data, &temp, "", "12345678901234567890").unwrap(),
+            temp.join("AppImages/Packlift/12345678901234567890")
         );
         assert_eq!(
             appimage_install_directory(
                 &installer.data,
+                &temp,
                 &folder.to_string_lossy(),
                 "12345678901234567890"
             )
@@ -5483,6 +5572,7 @@ mod tests {
         );
         assert!(appimage_install_directory(
             &installer.data,
+            &temp,
             "/path/that/does/not/exist",
             "12345678901234567890"
         )
@@ -5602,11 +5692,14 @@ mod tests {
         .unwrap();
         let id = "0123456789abcdef0123";
         let directory = data.join("games").join(id);
-        let saves = directory.join("wine/drive_c/users/player/Documents");
+        let prefix = data.join("games/hollow-knight-01234567/wine");
+        let saves = prefix.join("drive_c/users/player/Documents");
         fs::create_dir_all(&saves).unwrap();
         fs::write(saves.join("save"), "progress").unwrap();
         let game = serde_json::json!({
-            "id": id, "method": "wine", "game_shortcut": true, "directory": directory,
+            "id": id, "method": "wine", "runtime": "wine", "game_shortcut": true,
+            "isolated_prefix": true, "game_prefix_name": "hollow-knight-01234567",
+            "directory": directory,
         });
         manager.registry.save(&game).unwrap();
         manager.uninstall(&game).unwrap();
@@ -5658,12 +5751,13 @@ mod tests {
 
     #[test]
     fn new_shortcuts_can_isolate_prefixes_per_game_and_runtime() {
-        use super::{game_prefix, game_prefix_directory, Path};
+        use super::{game_prefix, game_prefix_directory, game_prefix_name, Path};
         let data = Path::new("/packlift");
         let id = "0123456789abcdef0123";
         let another = "0123456789abcdef0124";
         let mut record = serde_json::json!({
-            "id": id, "method": "wine", "runtime": "wine", "game_shortcut": true
+            "id": id, "method": "wine", "runtime": "wine", "game_shortcut": true,
+            "game_prefix_name": "my-game-01234567"
         });
         assert_eq!(
             game_prefix_directory(data, &record),
@@ -5672,16 +5766,23 @@ mod tests {
         record["isolated_prefix"] = true.into();
         assert_eq!(
             game_prefix_directory(data, &record),
-            Some(data.join("games").join(id).join("wine"))
+            Some(data.join("games").join("my-game-01234567").join("wine"))
         );
         assert_ne!(
-            game_prefix(data, id, "wine"),
-            game_prefix(data, another, "wine")
+            game_prefix(data, id, "my-game-01234567", "wine"),
+            game_prefix(data, another, "my-game-01234568", "wine")
         );
         record["runtime"] = "proton".into();
         assert_eq!(
             game_prefix_directory(data, &record),
-            Some(data.join("games").join(id).join("proton"))
+            Some(data.join("games").join("my-game-01234567").join("proton"))
+        );
+        assert_eq!(game_prefix_name("My Game!", id), "my-game-01234567");
+        record.as_object_mut().unwrap().remove("game_prefix_name");
+        assert_eq!(
+            game_prefix_directory(data, &record),
+            Some(data.join("games").join(id).join("proton")),
+            "existing prefixes without a stored name keep their original path"
         );
         record["id"] = "../escape".into();
         assert!(game_prefix_directory(data, &record).is_none());

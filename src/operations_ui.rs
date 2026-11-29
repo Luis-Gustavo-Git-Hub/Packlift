@@ -542,7 +542,7 @@ fn rebuild(list: &gtk::Box, entries: &[&Operation]) -> Option<RunningCard> {
     for entry in entries {
         let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
         card.add_css_class("packlift-update-section");
-        card.append(&home_label(&entry.title, "heading"));
+        card.append(&operation_title_label(&entry.title));
         match entry.phase {
             Phase::Running => {
                 running = Some(RunningCard::new(&card, &entry.title));
@@ -579,6 +579,15 @@ fn rebuild(list: &gtk::Box, entries: &[&Operation]) -> Option<RunningCard> {
     running
 }
 
+fn operation_title_label(title: &str) -> gtk::Label {
+    let label = home_label(title, "heading");
+    label.set_hexpand(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::Word);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label.set_max_width_chars(48);
+    label
+}
+
 pub(super) fn has_active_title(title: &str) -> bool {
     HISTORY.with_borrow(|history| {
         history.iter().any(|entry| {
@@ -602,14 +611,37 @@ pub(super) fn attach_button(header: &adw::HeaderBar) {
         .tooltip_text(tr("Operations"))
         .build();
     let popover = gtk::Popover::new();
-    let scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .min_content_width(280)
-        .max_content_height(460)
-        .propagate_natural_height(true)
-        .child(&panel())
-        .build();
+    let scroll = operations_scroll(&panel());
     popover.set_child(Some(&scroll));
     button.set_popover(Some(&popover));
     header.pack_end(&button);
+}
+
+fn operations_scroll(panel: &gtk::Box) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .min_content_width(360)
+        .width_request(360)
+        .max_content_height(460)
+        .propagate_natural_height(true)
+        .child(panel)
+        .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_operation_titles_wrap_at_word_boundaries_in_a_wide_panel() {
+        crate::with_gtk_test(|| {
+            let title = operation_title_label("Removing from your library · Hydra");
+            assert_eq!(title.wrap_mode(), gtk::pango::WrapMode::Word);
+            assert!(title.hexpands());
+
+            let scroll = operations_scroll(&gtk::Box::new(gtk::Orientation::Vertical, 8));
+            assert_eq!(scroll.min_content_width(), 360);
+            assert_eq!(scroll.width_request(), 360);
+        });
+    }
 }

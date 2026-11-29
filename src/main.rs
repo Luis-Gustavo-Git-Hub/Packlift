@@ -936,6 +936,18 @@ fn library_actions(
         buttons.append(&launch);
     }
 
+    if game && method == "wine" {
+        if let Some(prefix) =
+            packlift::installer::registered_windows_prefix(&packlift_data_dir(), &record)
+        {
+            buttons.append(&prefix_path_button_with_label(
+                window,
+                prefix,
+                tr("Open game prefix"),
+            ));
+        }
+    }
+
     let (remove, detail) = match (game, method) {
         (true, _) => (
             tr("Remove shortcut"),
@@ -987,52 +999,48 @@ fn library_actions(
             Some(check)
         } else if record["method"] == "wine" && record["game_shortcut"] == true {
             let data = packlift_data_dir();
-            let directory = record["id"]
-                .as_str()
-                .filter(|id| id.len() == 20 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                .map(|id| data.join("games").join(id));
-            directory
-                .filter(|directory| {
-                    directory.join("wine").is_dir() || directory.join("proton").is_dir()
+            let prefixes = ["wine", "proton"]
+                .into_iter()
+                .filter_map(|runtime| {
+                    let mut scoped = record.clone();
+                    scoped["runtime"] = serde_json::json!(runtime);
+                    packlift::installer::registered_windows_prefix(&data, &scoped)
                 })
-                .map(|directory| {
-                    let label =
-                        tr("Also delete the private prefixes, including saves and settings");
-                    let check = gtk::CheckButton::new();
-                    let text = home_label(label, "");
-                    check.set_child(Some(&text));
-                    check.update_property(&[gtk::accessible::Property::Label(label)]);
-                    if let Ok(area) = dialog.message_area().downcast::<gtk::Box>() {
-                        area.append(&check);
-                        let size = home_label(tr("Measuring prefix size…"), "dim-label");
-                        area.append(&size);
-                        let size = size.downgrade();
-                        glib::MainContext::default().spawn_local(async move {
-                            let result = gio::spawn_blocking(move || {
-                                ["wine", "proton"]
-                                    .into_iter()
-                                    .filter(|name| directory.join(name).exists())
-                                    .try_fold(0u64, |total, name| {
-                                        packlift::installer::directory_file_bytes(
-                                            &directory.join(name),
-                                        )
-                                        .map(|bytes| total.saturating_add(bytes))
-                                    })
+                .filter(|prefix| prefix.is_dir())
+                .collect::<Vec<_>>();
+            (!prefixes.is_empty()).then(|| {
+                let label = tr("Also delete the private prefixes, including saves and settings");
+                let check = gtk::CheckButton::new();
+                let text = home_label(label, "");
+                check.set_child(Some(&text));
+                check.update_property(&[gtk::accessible::Property::Label(label)]);
+                if let Ok(area) = dialog.message_area().downcast::<gtk::Box>() {
+                    area.append(&check);
+                    let size = home_label(tr("Measuring prefix size…"), "dim-label");
+                    area.append(&size);
+                    let size = size.downgrade();
+                    let prefixes_for_size = prefixes.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let result = gio::spawn_blocking(move || {
+                            prefixes_for_size.iter().try_fold(0u64, |total, prefix| {
+                                packlift::installer::directory_file_bytes(prefix)
+                                    .map(|bytes| total.saturating_add(bytes))
                             })
-                            .await;
-                            if let Some(size) = size.upgrade() {
-                                match result {
-                                    Ok(Ok(bytes)) => size.set_text(
-                                        &tr("Prefix size: {size}")
-                                            .replace("{size}", &human_size(bytes)),
-                                    ),
-                                    _ => size.set_text(tr("Prefix size unavailable.")),
-                                }
+                        })
+                        .await;
+                        if let Some(size) = size.upgrade() {
+                            match result {
+                                Ok(Ok(bytes)) => size.set_text(
+                                    &tr("Prefix size: {size}")
+                                        .replace("{size}", &human_size(bytes)),
+                                ),
+                                _ => size.set_text(tr("Prefix size unavailable.")),
                             }
-                        });
-                    }
-                    check
-                })
+                        }
+                    });
+                }
+                check
+            })
         } else {
             None
         };
@@ -1334,13 +1342,16 @@ fn open_package_review(
 
 fn package_review_window(app: &adw::Application) -> adw::ApplicationWindow {
     let window = adw::ApplicationWindow::new(app);
-    window.set_default_size(620, 540);
+    window.set_default_size(760, 640);
+    window.set_resizable(false);
     window
 }
 
 fn package_review_scroll(body: &gtk::Box) -> gtk::ScrolledWindow {
     let scroll = gtk::ScrolledWindow::new();
     scroll.add_css_class("packlift-package-review-scroll");
+    scroll.set_hexpand(true);
+    scroll.set_vexpand(true);
     scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     scroll.set_overlay_scrolling(false);
     scroll.set_child(Some(body));
@@ -2326,7 +2337,15 @@ fn show_success(app: &adw::Application, window: &adw::ApplicationWindow, record:
         let data = packlift_data_dir();
         let runtime = record["runtime"].as_str().unwrap_or_default();
         if let Some(prefix) = packlift::installer::registered_windows_prefix(&data, record) {
-            actions.append(&prefix_path_button(window, prefix));
+            actions.append(&prefix_path_button_with_label(
+                window,
+                prefix,
+                if is_game {
+                    tr("Open game prefix")
+                } else {
+                    tr("Open prefix folder")
+                },
+            ));
         } else {
             actions.append(&prefix_folder_button(window, runtime));
         }
@@ -2357,7 +2376,15 @@ fn prefix_folder_button(window: &adw::ApplicationWindow, runtime: &str) -> gtk::
 }
 
 fn prefix_path_button(window: &adw::ApplicationWindow, path: std::path::PathBuf) -> gtk::Button {
-    let button = text_button(tr("Open prefix folder"));
+    prefix_path_button_with_label(window, path, tr("Open prefix folder"))
+}
+
+fn prefix_path_button_with_label(
+    window: &adw::ApplicationWindow,
+    path: std::path::PathBuf,
+    label: &str,
+) -> gtk::Button {
+    let button = text_button(label);
     let parent = window.downgrade();
     button.connect_clicked(move |_| {
         if let Some(window) = parent.upgrade() {
@@ -2381,8 +2408,14 @@ fn show_prefix_path(window: &adw::ApplicationWindow, path: &Path) {
 
 fn record_image(record: &Value, size: i32) -> gtk::Image {
     let icon = record["exports"][0]["icon"].as_str().unwrap_or("");
-    let texture = if !icon.is_empty() && Path::new(icon).is_file() {
-        gtk::gdk::Texture::from_file(&gio::File::for_path(icon)).ok()
+    let flatpak_icon = (record["method"] == "flatpak")
+        .then(|| flatpak_icon_file(record))
+        .flatten();
+    let file_icon = flatpak_icon
+        .as_deref()
+        .or_else(|| (!icon.is_empty() && Path::new(icon).is_file()).then(|| Path::new(icon)));
+    let texture = if let Some(path) = file_icon {
+        gtk::gdk::Texture::from_file(&gio::File::for_path(path)).ok()
     } else {
         None
     };
@@ -2402,6 +2435,82 @@ fn record_image(record: &Value, size: i32) -> gtk::Image {
         });
     image.set_pixel_size(size);
     image
+}
+
+fn flatpak_icon_file(record: &Value) -> Option<std::path::PathBuf> {
+    let id = record["flatpak_app_id"]
+        .as_str()
+        .or_else(|| record["exports"][0]["icon"].as_str())?;
+    let mut icon_roots = Vec::new();
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| packlift::system::home_dir().join(".local/share"));
+    icon_roots.push(data_home.join("flatpak/exports/share/icons/hicolor"));
+    icon_roots.push(std::path::PathBuf::from(
+        "/var/lib/flatpak/exports/share/icons/hicolor",
+    ));
+    if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+        icon_roots.extend(
+            std::env::split_paths(&data_dirs)
+                .map(|path| path.join("flatpak/exports/share/icons/hicolor")),
+        );
+    }
+    if let Some((_, arch, branch)) = record["target"].as_str().and_then(|target| {
+        let mut parts = target.split('/');
+        Some((parts.next()?, parts.next()?, parts.next()?))
+    }) {
+        for installation in [
+            data_home.join("flatpak"),
+            Path::new("/var/lib/flatpak").into(),
+        ] {
+            let app = installation
+                .join("app")
+                .join(id)
+                .join(arch)
+                .join(branch)
+                .join("active");
+            icon_roots.push(app.join("files/share/icons/hicolor"));
+            icon_roots.push(app.join("export/share/icons/hicolor"));
+        }
+    }
+    find_flatpak_icon(id, &icon_roots)
+}
+
+fn find_flatpak_icon(id: &str, roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    const SIZES: [&str; 10] = [
+        "scalable", "512x512", "256x256", "128x128", "96x96", "64x64", "48x48", "32x32", "24x24",
+        "16x16",
+    ];
+    for root in roots {
+        for size in SIZES {
+            for extension in ["svg", "png", "xpm"] {
+                let path = root
+                    .join(size)
+                    .join("apps")
+                    .join(format!("{id}.{extension}"));
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn flatpak_icons_are_resolved_from_exported_theme_paths() {
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("packlift-flatpak-icon-{}", std::process::id()));
+    let icon = root.join("64x64/apps/org.example.Editor.png");
+    fs::create_dir_all(icon.parent().unwrap()).unwrap();
+    fs::write(&icon, b"icon").unwrap();
+    assert_eq!(
+        find_flatpak_icon("org.example.Editor", std::slice::from_ref(&root)),
+        Some(icon)
+    );
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn human_size(bytes: u64) -> String {
@@ -2785,7 +2894,9 @@ mod package_review_tests {
         assert_review_body_remains_in_original_scroll(&fixture);
         assert!(fixture.body.first_child().unwrap().is::<gtk::Box>());
 
-        assert_eq!(fixture.window.default_size(), (620, 540));
+        assert_eq!(fixture.window.default_size(), (760, 640));
+        assert!(!fixture.window.is_resizable());
+        assert!(fixture.scroll.vexpands());
         assert_eq!(
             fixture.scroll.vscrollbar_policy(),
             gtk::PolicyType::Automatic

@@ -3,7 +3,9 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use adw::prelude::*;
 use packlift::{
     core::Result,
-    flatpak::{Access, BusAccess, Change, FileAccess, FlatpakTarget, Permissions},
+    flatpak::{
+        filesystem_enabled, Access, BusAccess, Change, FileAccess, FlatpakTarget, Permissions,
+    },
 };
 use serde_json::Value;
 
@@ -26,6 +28,34 @@ impl PermissionSwitch {
     fn change(&self) -> Option<Change> {
         let active = self.row.is_active();
         (active != self.original.get()).then_some(Change::Toggle(self.kind, self.key, active))
+    }
+}
+
+struct FilesystemSwitch {
+    key: &'static str,
+    row: adw::SwitchRow,
+    original: Cell<bool>,
+}
+
+impl FilesystemSwitch {
+    fn load(&self, permissions: &str) {
+        let active = filesystem_enabled(permissions, self.key);
+        self.row.set_active(active);
+        self.original.set(active);
+    }
+
+    fn change(&self) -> Option<Change> {
+        let active = self.row.is_active();
+        (active != self.original.get()).then(|| {
+            Change::Filesystem(
+                self.key.into(),
+                if active {
+                    FileAccess::ReadWrite
+                } else {
+                    FileAccess::Deny
+                },
+            )
+        })
     }
 }
 
@@ -72,6 +102,7 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
                 (Access::Device, "usb", "USB devices"),
                 (Access::Device, "all", "All devices"),
                 (Access::Device, "kvm", "Virtualization (KVM)"),
+                (Access::Device, "shm", "Shared memory device"),
             ][..],
         ),
         (
@@ -80,10 +111,29 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
                 (Access::Socket, "cups", "Printing"),
                 (Access::Socket, "ssh-auth", "SSH agent"),
                 (Access::Socket, "gpg-agent", "GPG agent"),
+                (Access::Socket, "gpg-agent-extra", "GPG agent extra socket"),
+                (
+                    Access::Socket,
+                    "gpg-agent-browser",
+                    "GPG agent browser socket",
+                ),
+                (Access::Socket, "gpg-agent-ssh", "GPG agent SSH socket"),
                 (Access::Socket, "pcsc", "Smart cards"),
                 (Access::Socket, "session-bus", "Unrestricted session bus"),
                 (Access::Socket, "system-bus", "Unrestricted system bus"),
                 (Access::Feature, "bluetooth", "Bluetooth"),
+                (Access::Feature, "devel", "Development tools"),
+                (
+                    Access::Feature,
+                    "multiarch",
+                    "Programs from other architectures",
+                ),
+                (
+                    Access::Feature,
+                    "per-app-dev-shm",
+                    "Application shared memory",
+                ),
+                (Access::Feature, "canbus", "Controller Area Network bus"),
             ][..],
         ),
     ] {
@@ -101,6 +151,36 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
         }
         controls.append(&group);
     }
+
+    let filesystem_group = adw::PreferencesGroup::builder()
+        .title(tr("Files and folders"))
+        .description(tr("Common filesystem access granted to this app."))
+        .build();
+    let filesystem_switches = [
+        ("home", "Home folder"),
+        ("host", "All system files"),
+        ("xdg-download", "Downloads"),
+        ("xdg-documents", "Documents"),
+        ("xdg-pictures", "Pictures"),
+        ("xdg-videos", "Videos"),
+        ("xdg-music", "Music"),
+        ("xdg-desktop", "Desktop"),
+        ("xdg-public-share", "Public share"),
+    ]
+    .into_iter()
+    .map(|(key, label)| {
+        let row = adw::SwitchRow::builder().title(tr(label)).build();
+        let switch = FilesystemSwitch {
+            key,
+            row,
+            original: Cell::new(false),
+        };
+        filesystem_group.add(&switch.row);
+        switch
+    })
+    .collect::<Vec<_>>();
+    controls.append(&filesystem_group);
+    let filesystem_switches = Rc::new(filesystem_switches);
 
     let extra = adw::PreferencesGroup::new();
     let advanced = rule_group(&extra, tr("Advanced"));
@@ -199,11 +279,12 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
     actions.append(&reset);
     actions.append(&spacer);
     actions.append(&save);
-    controls.append(&actions);
+    prepend_actions(&controls, &actions);
 
     let switches = Rc::new(switches);
     let update = {
         let switches = switches.clone();
+        let filesystem_switches = filesystem_switches.clone();
         let entries = [
             path.clone(),
             service.clone(),
@@ -214,6 +295,9 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
         move |permissions: Permissions, reload_edits: bool| {
             if reload_edits {
                 for switch in &*switches {
+                    switch.load(&permissions.effective);
+                }
+                for switch in filesystem_switches.iter() {
                     switch.load(&permissions.effective);
                 }
                 location.set_selected(0);
@@ -262,11 +346,17 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
     retry.connect_clicked(move |_| reload.run(Action::Load));
 
     let save_editor = editor.clone();
+    let filesystem_switches_for_save = filesystem_switches.clone();
     save.connect_clicked(move |_| {
         let mut changes: Vec<_> = switches
             .iter()
             .filter_map(PermissionSwitch::change)
             .collect();
+        changes.extend(
+            filesystem_switches_for_save
+                .iter()
+                .filter_map(FilesystemSwitch::change),
+        );
         if !path.text().trim().is_empty() {
             let mode = match file_modes.selected() {
                 1 => FileAccess::ReadOnly,
@@ -488,4 +578,47 @@ fn set_status(label: &gtk::Label, message: &str, error: bool) {
         label.remove_css_class("error");
     }
     label.announce(message, gtk::AccessibleAnnouncementPriority::Medium);
+}
+
+fn prepend_actions(controls: &gtk::Box, actions: &gtk::Box) {
+    controls.prepend(actions);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_and_reset_actions_are_first_in_the_permissions_editor() {
+        crate::with_gtk_test(|| {
+            let controls = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            let filesystem = gtk::Label::new(Some("Files and folders"));
+            controls.append(&filesystem);
+            let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            actions.append(&gtk::Button::with_label("Reset"));
+            actions.append(&gtk::Button::with_label("Save"));
+            prepend_actions(&controls, &actions);
+            assert_eq!(controls.first_child(), Some(actions.clone().upcast()));
+            assert_eq!(actions.next_sibling(), Some(filesystem.upcast()));
+        });
+    }
+
+    #[test]
+    fn filesystem_permission_switch_loads_and_tracks_changes() {
+        crate::with_gtk_test(|| {
+            let switch = FilesystemSwitch {
+                key: "xdg-download",
+                row: adw::SwitchRow::new(),
+                original: Cell::new(false),
+            };
+            switch.load("[Context]\nfilesystems=xdg-download;\n");
+            assert!(switch.row.is_active());
+            assert!(switch.change().is_none());
+            switch.row.set_active(false);
+            assert!(matches!(
+                switch.change(),
+                Some(Change::Filesystem(_, FileAccess::Deny))
+            ));
+        });
+    }
 }

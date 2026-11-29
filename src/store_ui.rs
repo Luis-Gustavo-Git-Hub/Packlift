@@ -185,8 +185,16 @@ fn set_favorite_icon(button: &gtk::Button, saved: bool) {
     button.update_property(&[gtk::accessible::Property::Label(label)]);
 }
 
+fn style_favorite_button(button: &gtk::Button) {
+    button.add_css_class("flat");
+    button.add_css_class("circular");
+    button.set_size_request(36, 36);
+    button.set_valign(gtk::Align::Center);
+}
+
 fn favorite_button(app: &CatalogApp, window: &adw::ApplicationWindow) -> gtk::Button {
     let button = gtk::Button::new();
+    style_favorite_button(&button);
     let candidate = app.id.clone();
     button.connect_map(move |button| {
         let saved = read_favorites().is_ok_and(|apps| apps.iter().any(|app| app.id == candidate));
@@ -2181,6 +2189,14 @@ fn detail_page_toolbar(
     (toolbar, header)
 }
 
+fn store_detail_progress_slot(hero: &gtk::Box) -> gtk::Box {
+    let progress = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    progress.set_visible(false);
+    progress.set_hexpand(true);
+    hero.append(&progress);
+    progress
+}
+
 fn show_app_details(
     window: &adw::ApplicationWindow,
     remote: &Remote,
@@ -2212,7 +2228,7 @@ fn show_app_details(
     developer.set_size_request(-1, 20);
     title.append(&developer);
     identity.append(&title);
-    let install_controls = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let install_controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     install_controls.set_valign(gtk::Align::Center);
     let repository = gtk::DropDown::new(
         Some(gtk::StringList::new(&[&remote.label()])),
@@ -2231,13 +2247,13 @@ fn show_app_details(
     install.add_css_class("pill");
     install.set_width_request(104);
     install_controls.append(&install);
+    if remote.flathub {
+        install_controls.append(&favorite_button(app, window));
+    }
     let actions = gtk::Box::new(gtk::Orientation::Vertical, 6);
     actions.set_hexpand(false);
     actions.set_valign(gtk::Align::Center);
     actions.append(&install_controls);
-    if remote.flathub {
-        actions.append(&favorite_button(app, window));
-    }
     identity.append(&actions);
 
     let installed_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -2257,10 +2273,7 @@ fn show_app_details(
     installed_actions.append(&uninstall);
     actions.append(&installed_actions);
     hero.append(&identity);
-    let progress = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    progress.set_visible(false);
-    progress.set_width_request(128);
-    actions.append(&progress);
+    let progress = store_detail_progress_slot(&hero);
 
     let facts = gtk::FlowBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -3007,6 +3020,32 @@ fn review_comments_follow_the_ratings_without_reserved_space() {
             .unwrap();
         assert_eq!(message.text(), tr("No written reviews available."));
         assert_eq!(message.prev_sibling(), ratings_only.first_child());
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn favorite_control_is_a_compact_icon_button() {
+    crate::with_gtk_test(|| {
+        let button = gtk::Button::new();
+        style_favorite_button(&button);
+        assert!(button.has_css_class("flat"));
+        assert!(button.has_css_class("circular"));
+        assert_eq!(button.width_request(), 36);
+        assert_eq!(button.height_request(), 36);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn app_detail_progress_uses_the_full_hero_width() {
+    crate::with_gtk_test(|| {
+        let hero = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let progress = store_detail_progress_slot(&hero);
+        assert_eq!(progress.parent(), Some(hero.clone().upcast()));
+        assert!(progress.hexpands());
+        assert_eq!(progress.width_request(), -1);
+        assert!(!progress.is_visible());
     });
 }
 
