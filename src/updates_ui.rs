@@ -641,9 +641,21 @@ fn format_flatpak_status(result: &Available) -> String {
 }
 
 fn system_updater(runner: &Runner) -> Option<SystemUpdater> {
-    if runner.available("pkcon") {
+    let rpm_ostree = runner.available("rpm-ostree");
+    if rpm_ostree
+        && runner
+            .run(
+                &command(&["test", "-e", "/run/ostree-booted"]),
+                false,
+                true,
+                false,
+            )
+            .is_ok_and(|output| output.status.success())
+    {
+        Some(SystemUpdater::RpmOstree)
+    } else if runner.available("pkcon") {
         Some(SystemUpdater::PackageKit)
-    } else if runner.available("rpm-ostree") {
+    } else if rpm_ostree {
         Some(SystemUpdater::RpmOstree)
     } else {
         None
@@ -1221,6 +1233,18 @@ fn install_system_update(
     let args = match updater {
         SystemUpdater::RpmOstree => {
             runner.write("Staging the system update");
+            if runner.available("script") {
+                // rpm-ostree hides live download metrics when stdout is a pipe.
+                let args = system_command(&[
+                    "TERM=xterm",
+                    "script",
+                    "-qefc",
+                    "stty cols 180 rows 24; exec rpm-ostree upgrade",
+                    "/dev/null",
+                ]);
+                runner.run_with_terminal_progress(&args)?;
+                return Ok(());
+            }
             system_command(&["rpm-ostree", "upgrade"])
         }
         SystemUpdater::PackageKit => {

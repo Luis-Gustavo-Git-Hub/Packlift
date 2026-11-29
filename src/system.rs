@@ -121,6 +121,21 @@ impl Runner {
         watch_bus: bool,
         check: bool,
     ) -> Result<Output> {
+        self.run_streaming(args, local, watch_bus, check, false)
+    }
+
+    pub fn run_with_terminal_progress(&self, args: &[String]) -> Result<Output> {
+        self.run_streaming(args, false, true, true, true)
+    }
+
+    fn run_streaming(
+        &self,
+        args: &[String],
+        local: bool,
+        watch_bus: bool,
+        check: bool,
+        terminal_output: bool,
+    ) -> Result<Output> {
         let mut command = self.command(args, local, watch_bus);
         let flatpak_transaction = args.first().is_some_and(|arg| arg == "flatpak")
             && args
@@ -174,6 +189,14 @@ impl Runner {
         let (stdout_tx, stdout_rx) = mpsc::channel();
         if let Some(stdout) = child.stdout.take() {
             std::thread::spawn(move || {
+                if terminal_output {
+                    if let Err(error) =
+                        read_terminal_progress(stdout, |line| stdout_tx.send(Ok(line)).is_ok())
+                    {
+                        let _ = stdout_tx.send(Err(error));
+                    }
+                    return;
+                }
                 for line in BufReader::new(stdout).lines() {
                     match line {
                         Ok(line) => {
@@ -563,6 +586,76 @@ impl Runner {
 
     pub fn log_path(&self) -> &Path {
         &self.log_path
+    }
+}
+
+fn read_terminal_progress(
+    mut input: impl Read,
+    mut emit: impl FnMut(String) -> bool,
+) -> std::io::Result<()> {
+    let mut buffer = [0u8; 4096];
+    let mut line = Vec::new();
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            if !line.is_empty() {
+                emit(terminal_text(&line));
+            }
+            return Ok(());
+        }
+        for byte in &buffer[..count] {
+            if matches!(*byte, b'\n' | b'\r') || line.len() >= 65_536 {
+                let text = terminal_text(&line);
+                if !text.trim().is_empty() && !emit(text) {
+                    return Ok(());
+                }
+                line.clear();
+            }
+            if !matches!(*byte, b'\n' | b'\r') {
+                line.push(*byte);
+            }
+        }
+    }
+}
+
+fn terminal_text(line: &[u8]) -> String {
+    let mut text = Vec::with_capacity(line.len());
+    let mut bytes = line.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte == 0x1b && bytes.next_if_eq(&b'[').is_some() {
+            for byte in bytes.by_ref() {
+                if (0x40..=0x7e).contains(&byte) {
+                    break;
+                }
+            }
+        } else if byte == b'\t' || byte >= b' ' {
+            text.push(byte);
+        }
+    }
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+#[cfg(test)]
+mod terminal_progress_tests {
+    use super::read_terminal_progress;
+
+    #[test]
+    fn reads_carriage_return_progress_and_removes_terminal_colors() {
+        let input = b"\x1b[2K\x1b[32mReceiving delta parts: 5/10 8 MB/s 1.2 GB/2.4 GB\x1b[0m\r\x1b[2KWriting objects: 30% (3/10)\r";
+        let mut lines = Vec::new();
+        read_terminal_progress(&input[..], |line| {
+            lines.push(line);
+            true
+        })
+        .unwrap();
+
+        assert_eq!(
+            lines,
+            [
+                "Receiving delta parts: 5/10 8 MB/s 1.2 GB/2.4 GB",
+                "Writing objects: 30% (3/10)"
+            ]
+        );
     }
 }
 

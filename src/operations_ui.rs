@@ -6,7 +6,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, LazyLock, Mutex,
     },
     time::Duration,
 };
@@ -283,6 +283,8 @@ struct Progress {
     explanation: &'static str,
     item: Option<(u32, u32)>,
     percent: Option<u8>,
+    downloaded: Option<u64>,
+    download_total: Option<u64>,
 }
 
 impl Progress {
@@ -297,6 +299,8 @@ impl Progress {
             explanation,
             item: None,
             percent: None,
+            downloaded: None,
+            download_total: None,
         }
     }
 }
@@ -342,9 +346,12 @@ fn describe_progress(line: &str) -> Option<Progress> {
                 .split_whitespace()
                 .find_map(|word| word.strip_suffix('%')?.parse::<u8>().ok())
                 .filter(|value| *value <= 100);
+            let (downloaded, download_total) = transfer_sizes(tail);
             return Some(Progress {
                 item,
                 percent,
+                downloaded,
+                download_total,
                 ..Progress::stage(stage, explanation)
             });
         }
@@ -446,32 +453,107 @@ fn describe_progress(line: &str) -> Option<Progress> {
 
 fn system_progress(line: &str) -> Option<Progress> {
     let line = line.trim();
-    let (stage, explanation) = if line == "Checking for system updates" {
-        (
-            "Checking for system updates",
-            "Looking for a new system version or package updates.",
-        )
-    } else if line == "Staging the system update" {
-        (
-            "Staging the system update",
-            "Preparing a new system deployment. A restart applies it.",
-        )
-    } else if line == "Installing system updates" || line.starts_with("Percentage:") {
-        (
-            "Installing system updates",
-            "Downloading and applying system package updates.",
-        )
-    } else {
-        return None;
-    };
+    let (stage, explanation) =
+        if line == "Checking for system updates" || line.starts_with("Scanning metadata:") {
+            (
+                "Checking for system updates",
+                "Looking for a new system version or package updates.",
+            )
+        } else if line == "Staging the system update"
+            || line.starts_with("Writing objects:")
+            || line.starts_with("Staging deployment")
+            || line.starts_with("Writing deploy")
+            || line.starts_with("Creating deployment")
+        {
+            (
+                "Staging the system update",
+                "Preparing a new system deployment. A restart applies it.",
+            )
+        } else if line.starts_with("Receiving ")
+            || [
+                "Downloading packages",
+                "Downloading image",
+                "Downloading layer",
+                "Fetching layer",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+            || line
+                .strip_prefix("Status:")
+                .is_some_and(|state| state.trim().starts_with("Downloading"))
+        {
+            (
+                "Downloading system update",
+                "Receiving files for the system update.",
+            )
+        } else if line == "Installing system updates"
+            || line.starts_with("Percentage:")
+            || line.starts_with("Checking out ")
+            || line.starts_with("Importing ")
+            || line.starts_with("Applying system")
+            || line.strip_prefix("Status:").is_some_and(|state| {
+                let state = state.trim();
+                ["Installing", "Updating", "Committing", "Testing changes"]
+                    .iter()
+                    .any(|prefix| state.starts_with(prefix))
+            })
+        {
+            (
+                "Installing system updates",
+                "Downloading and applying system package updates.",
+            )
+        } else {
+            return None;
+        };
+    let (downloaded, download_total) =
+        transfer_sizes(line.rsplit_once("/s ").map_or(line, |(_, amount)| amount));
     let percent = line
         .strip_prefix("Percentage:")
         .and_then(|value| value.trim().trim_end_matches('%').parse::<u8>().ok())
-        .filter(|value| *value <= 100);
+        .or_else(|| {
+            line.split_whitespace()
+                .find_map(|word| word.strip_suffix('%')?.parse::<u8>().ok())
+        })
+        .filter(|value| *value <= 100)
+        .or_else(|| {
+            let (downloaded, total) = (downloaded?, download_total?);
+            (total > 0 && downloaded <= total)
+                .then(|| ((u128::from(downloaded) * 100) / u128::from(total)) as u8)
+        });
     Some(Progress {
         percent,
+        downloaded,
+        download_total,
         ..Progress::stage(stage, explanation)
     })
+}
+
+fn transfer_sizes(text: &str) -> (Option<u64>, Option<u64>) {
+    static SIZE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(\d+(?:\.\d+)?)[ \t\u{a0}\u{202f}]*(bytes?|[KMGT]i?B|B)\b\s*$")
+            .unwrap()
+    });
+    let size = |value: &str| {
+        let parts = SIZE.captures(value)?;
+        let number = parts[1].parse::<f64>().ok()?;
+        let unit = parts[2].to_ascii_lowercase();
+        let power = match unit.as_bytes().first() {
+            Some(b'k') => 1,
+            Some(b'm') => 2,
+            Some(b'g') => 3,
+            Some(b't') => 4,
+            _ => 0,
+        };
+        let base: f64 = if unit.contains('i') { 1024.0 } else { 1000.0 };
+        let bytes = number * base.powi(power);
+        (bytes.is_finite() && bytes <= u64::MAX as f64).then_some(bytes.round() as u64)
+    };
+    if let Some((received, total)) = text.rsplit_once('/').or_else(|| text.rsplit_once(" of ")) {
+        if let (Some(received), Some(total)) = (size(received), size(total)) {
+            return (Some(received), Some(total));
+        }
+    }
+    (size(text), None)
 }
 fn cancel(id: u64) {
     let pending = PENDING.with_borrow_mut(|queue| {
@@ -643,6 +725,16 @@ impl RunningCard {
             });
             self.bar.set_fraction(f64::from(percent) / 100.0);
         }
+        if let Some(downloaded) = progress.downloaded {
+            let amount = glib::format_size(downloaded);
+            details.push(if let Some(total) = progress.download_total {
+                tr("Downloaded {amount} of {total}")
+                    .replace("{amount}", &amount)
+                    .replace("{total}", &glib::format_size(total))
+            } else {
+                tr("Downloaded {amount}").replace("{amount}", &amount)
+            });
+        }
         self.measurement.set_text(&details.join(" · "));
         self.measurement.set_visible(!details.is_empty());
         self.bar.set_visible(progress.percent.is_some());
@@ -765,6 +857,48 @@ mod tests {
         assert_eq!(installing.stage, "Installing system updates");
         assert_eq!(installing.percent, Some(42));
         assert_eq!(describe_progress("Percentage: 101").unwrap().percent, None);
+
+        // rpm-ostree prints live transfer totals on a single terminal line.
+        let receiving =
+            describe_progress("Receiving delta parts: 5/10 8.6 MB/s 1.2 GB/2.4 GB").unwrap();
+        assert_eq!(receiving.stage, "Downloading system update");
+        assert_eq!(receiving.downloaded, Some(1_200_000_000));
+        assert_eq!(receiving.download_total, Some(2_400_000_000));
+        assert_eq!(receiving.percent, Some(50));
+
+        // Object receiving can report a useful percentage without byte totals.
+        let objects = describe_progress("Receiving objects: 30% (3/10) 50 MB/s 440 MB").unwrap();
+        assert_eq!(objects.stage, "Downloading system update");
+        assert_eq!(objects.percent, Some(30));
+        assert_eq!(objects.downloaded, Some(440_000_000));
+        assert_eq!(objects.download_total, None);
+
+        let writing = describe_progress("Writing objects: 30% (3/10)").unwrap();
+        assert_eq!(writing.stage, "Staging the system update");
+        assert_eq!(writing.percent, Some(30));
+        assert_eq!(
+            transfer_sizes("Downloaded 1.5 GiB of 2 GiB"),
+            (Some(1_610_612_736), Some(2_147_483_648))
+        );
+        assert_eq!(describe_progress("Downloading unrelated data: 12 GB"), None);
+    }
+
+    #[test]
+    fn running_card_shows_download_size_in_gigabytes() {
+        crate::with_gtk_test(|| {
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            let running = RunningCard::new(&card, "Updating the system");
+            let mut progress =
+                system_progress("Receiving delta parts: 5/10 8 MB/s 1.2 GB/2.4 GB").unwrap();
+            progress.item = Some((1, 1));
+            running.update(progress);
+
+            assert_eq!(running.stage.text(), tr("Downloading system update"));
+            assert!(running.measurement.is_visible());
+            assert!(running.measurement.text().contains("1.2 GB"));
+            assert!(running.measurement.text().contains("2.4 GB"));
+            assert!(running.measurement.text().contains("50%"));
+        });
     }
 
     #[test]
