@@ -17,3 +17,10 @@
 
 - Para testes que criam widgets GTK, use `xvfb-run -a` no CI. Se uma validação não puder ser executada localmente, registre o motivo e confirme que o CI a executa antes de integrar a mudança.
 - Mantenha os testes no mesmo commit ou PR da alteração que eles protegem e inclua os resultados das validações no resumo final.
+
+## Entrega em `main`
+
+- Depois que as validações passarem, faça commit das alterações autorizadas e envie para `origin/main`. Não deixe o trabalho apenas no diretório local.
+- Após o push, confirme que o GitHub Actions iniciou para o commit enviado e acompanhe o workflow até concluir; informe o resultado no resumo.
+- Se o push for rejeitado por proteção da branch ou conflito, não force o push. Resolva a causa sem sobrescrever commits remotos ou explique claramente o bloqueio.
+- Siga uma instrução explícita posterior do usuário para não publicar uma alteração específica.
