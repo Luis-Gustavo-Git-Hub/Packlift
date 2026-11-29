@@ -2470,14 +2470,14 @@ fn flatpak_icon_file(record: &Value) -> Option<std::path::PathBuf> {
     } else {
         [system_flatpak, user_flatpak.as_path()]
     };
-    installations
+    let installed_icon = installations
         .into_iter()
-        .find_map(|installation| installed_flatpak_icon(record, id, installation))
-        .or_else(|| {
-            let data_dirs = std::env::var_os("XDG_DATA_DIRS")?;
-            std::env::split_paths(&data_dirs)
-                .find_map(|path| installed_flatpak_icon(record, id, &path.join("flatpak")))
-        })
+        .find_map(|installation| installed_flatpak_icon(record, id, installation));
+    installed_icon.or_else(|| {
+        let data_dirs = std::env::var_os("XDG_DATA_DIRS")?;
+        std::env::split_paths(&data_dirs)
+            .find_map(|path| installed_flatpak_icon(record, id, &path.join("flatpak")))
+    })
 }
 
 fn installed_flatpak_icon(
