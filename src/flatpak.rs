@@ -1,7 +1,162 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::{
     core::{PackliftError, Result},
-    system::{host_access_available, operation, Runner},
+    system::{cancellation_requested, host_access_available, operation, Runner},
 };
+
+#[derive(Clone)]
+pub struct UpdateGroup {
+    pub scope: &'static str,
+    pub origin: String,
+    pub refs: Vec<String>,
+}
+
+pub struct PendingUpdates {
+    pub groups: Vec<UpdateGroup>,
+    pub failed_remotes: Vec<String>,
+}
+
+pub fn pending_updates(runner: &Runner) -> Result<PendingUpdates> {
+    find_pending_updates(|args| runner.capture(args, false))
+}
+
+fn find_pending_updates(
+    mut capture: impl FnMut(&[String]) -> Result<String>,
+) -> Result<PendingUpdates> {
+    let mut result = PendingUpdates {
+        groups: Vec::new(),
+        failed_remotes: Vec::new(),
+    };
+    let mut checked_scopes = 0;
+    for scope in ["--user", "--system"] {
+        let query =
+            |verb: &str, columns: &str| ["flatpak", verb, scope, columns].map(str::to_owned);
+        let installed = capture(&query("list", "--columns=origin,ref"));
+        let (installed, enabled) = match installed {
+            Ok(installed) if installed.trim().is_empty() => {
+                checked_scopes += 1;
+                continue;
+            }
+            Ok(installed) => match capture(&query("remotes", "--columns=name")) {
+                Ok(enabled) => (installed, enabled),
+                Err(error) => {
+                    result.failed_remotes.push(format!("{scope}: {error}"));
+                    continue;
+                }
+            },
+            Err(error) => {
+                result.failed_remotes.push(format!("{scope}: {error}"));
+                continue;
+            }
+        };
+        checked_scopes += 1;
+        let enabled: BTreeSet<_> = enabled.lines().map(str::trim).collect();
+        let mut origins = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for line in installed.lines() {
+            let mut columns = line.split_whitespace();
+            if let (Some(origin), Some(reference)) = (columns.next(), columns.next()) {
+                if enabled.contains(origin) {
+                    origins
+                        .entry(origin)
+                        .or_default()
+                        .insert(ref_without_kind(reference));
+                }
+            }
+        }
+        for (origin, refs) in origins {
+            let args = [
+                "flatpak",
+                "remote-ls",
+                scope,
+                "--updates",
+                "--columns=ref",
+                "--",
+                origin,
+            ]
+            .map(str::to_owned);
+            match capture(&args) {
+                Ok(output) => {
+                    let pending: BTreeSet<_> = output
+                        .split_whitespace()
+                        .filter(|reference| refs.contains(ref_without_kind(reference)))
+                        .filter(|reference| {
+                            reference.starts_with("app/") || reference.starts_with("runtime/")
+                        })
+                        .map(str::to_owned)
+                        .collect();
+                    if !pending.is_empty() {
+                        result.groups.push(UpdateGroup {
+                            scope,
+                            origin: origin.into(),
+                            refs: pending.into_iter().collect(),
+                        });
+                    }
+                }
+                Err(_) => result.failed_remotes.push(format!("{scope}: {origin}")),
+            }
+        }
+    }
+    if checked_scopes == 0 {
+        return Err(PackliftError::Message(result.failed_remotes.join("\n")));
+    }
+    Ok(result)
+}
+
+fn ref_without_kind(reference: &str) -> &str {
+    reference
+        .strip_prefix("app/")
+        .or_else(|| reference.strip_prefix("runtime/"))
+        .unwrap_or(reference)
+}
+
+pub fn install_updates(
+    runner: &Runner,
+    groups: &[UpdateGroup],
+    noninteractive: bool,
+) -> Result<()> {
+    install_update_groups(groups, noninteractive, |group, args| {
+        let stage = if group.scope == "--user" {
+            "Updating Flatpaks for my account"
+        } else {
+            "Updating system Flatpaks"
+        };
+        runner.write(&format!("{stage} ({})", group.origin));
+        runner.run(args, false, true, true).map(|_| ())
+    })
+}
+
+fn install_update_groups(
+    groups: &[UpdateGroup],
+    noninteractive: bool,
+    mut run: impl FnMut(&UpdateGroup, &[String]) -> Result<()>,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    for group in groups.iter().filter(|group| !group.refs.is_empty()) {
+        if cancellation_requested() {
+            return Err(PackliftError::Message("Operation canceled.".into()));
+        }
+        let mut args = ["flatpak", "update", group.scope, "--assumeyes"]
+            .map(str::to_owned)
+            .to_vec();
+        if noninteractive {
+            args.push("--noninteractive".into());
+        }
+        args.push("--".into());
+        args.extend(group.refs.iter().cloned());
+        if let Err(error) = run(group, &args) {
+            if cancellation_requested() {
+                return Err(error);
+            }
+            errors.push(format!("{} ({}): {error}", group.origin, group.scope));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(PackliftError::Message(errors.join("\n")))
+    }
+}
 
 pub(crate) fn installation_flag(scope: &str) -> Option<String> {
     match scope {
@@ -269,6 +424,102 @@ impl FlatpakTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_updates_for_enabled_remotes_even_if_another_fails() {
+        let broken = || Err(PackliftError::Message("unreachable".into()));
+        let updates = find_pending_updates(|args| {
+            let words: Vec<_> = args.iter().map(String::as_str).collect();
+            match words.as_slice() {
+                ["flatpak", "list", "--user", ..] => Ok(concat!(
+                    "offline\torg.example.Offline/x86_64/stable\n",
+                    "flathub\torg.example.User/x86_64/stable\n",
+                    "packlift-origin\torg.example.Bundle/x86_64/stable\n",
+                ).into()),
+                ["flatpak", "list", "--system", ..] => Ok("flathub\torg.example.System/x86_64/24.08\n".into()),
+                ["flatpak", "remotes", "--user", "--columns=name"] => Ok("offline\nflathub\n".into()),
+                ["flatpak", "remotes", "--system", "--columns=name"] => Ok("flathub\n".into()),
+                ["flatpak", "remote-ls", "--user", "--updates", "--columns=ref", "--", "offline"] => broken(),
+                ["flatpak", "remote-ls", "--user", "--updates", "--columns=ref", "--", "flathub"] => Ok(concat!(
+                    "app/org.example.User/x86_64/stable\n",
+                    "app/org.example.Unrelated/x86_64/stable\n",
+                ).into()),
+                ["flatpak", "remote-ls", "--system", "--updates", "--columns=ref", "--", "flathub"] => Ok("runtime/org.example.System/x86_64/24.08\n".into()),
+                _ => panic!("unexpected query: {args:?}"),
+            }
+        }).unwrap();
+        assert_eq!(updates.failed_remotes, ["--user: offline"]);
+        assert_eq!(updates.groups.len(), 2);
+        assert_eq!(updates.groups[0].scope, "--user");
+        assert_eq!(
+            updates.groups[0].refs,
+            ["app/org.example.User/x86_64/stable"]
+        );
+        assert_eq!(updates.groups[1].scope, "--system");
+        assert_eq!(
+            updates.groups[1].refs,
+            ["runtime/org.example.System/x86_64/24.08"]
+        );
+    }
+
+    #[test]
+    fn failed_flatpak_transaction_does_not_block_other_update_groups() {
+        let group = |scope, origin: &str, reference: &str| UpdateGroup {
+            scope,
+            origin: origin.into(),
+            refs: vec![reference.into()],
+        };
+        let groups = [
+            group("--user", "broken", "app/org.example.Broken/x86_64/stable"),
+            group("--user", "flathub", "app/org.example.Works/x86_64/stable"),
+            group(
+                "--system",
+                "fedora",
+                "runtime/org.example.Platform/x86_64/f45",
+            ),
+        ];
+        let mut attempts = Vec::new();
+        let error = install_update_groups(&groups, true, |group, args| {
+            attempts.push(args.to_vec());
+            if group.origin == "broken" {
+                Err(PackliftError::Message("Download failed".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("broken"));
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(
+            attempts[1],
+            [
+                "flatpak",
+                "update",
+                "--user",
+                "--assumeyes",
+                "--noninteractive",
+                "--",
+                "app/org.example.Works/x86_64/stable"
+            ]
+        );
+        assert_eq!(
+            attempts[2],
+            [
+                "flatpak",
+                "update",
+                "--system",
+                "--assumeyes",
+                "--noninteractive",
+                "--",
+                "runtime/org.example.Platform/x86_64/f45"
+            ]
+        );
+        install_update_groups(&groups[1..2], false, |_, args| {
+            assert!(!args.iter().any(|arg| arg == "--noninteractive"));
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn edits_use_specific_flatpak_override_flags() {

@@ -8,9 +8,11 @@ use std::{
 };
 
 use adw::prelude::*;
+use fs2::FileExt;
 use packlift::{
     appimage_download::{direct_appimage_source, download_direct, resolve_direct, DirectDownload},
     core::{PackliftError, Result},
+    flatpak::{self, UpdateGroup},
     installer::{
         directory_file_bytes, managed_appimage_path_for_record, normalize_appimage_source,
         recover_appimage_stage,
@@ -36,8 +38,7 @@ enum SystemUpdater {
 #[derive(Clone)]
 enum Backend {
     System(SystemUpdater),
-    Flatpak(&'static str, Vec<String>),
-    Flatpaks(Vec<(&'static str, Vec<String>)>),
+    Flatpaks(Vec<UpdateGroup>),
     AppImages(String, Vec<AppImageUpdate>),
 }
 
@@ -466,6 +467,7 @@ pub(super) fn run_background(app: &adw::Application) {
     let app = app.upcast_ref::<gtk::Application>().downgrade();
     if let Some(app) = app.upgrade() {
         start_background_system_check(&app);
+        schedule_due_updates(&app);
     }
     let schedule_app = app.clone();
     glib::timeout_add_seconds_local(60, move || {
@@ -489,7 +491,7 @@ impl Source {
     fn schedule_keys(self) -> (&'static str, &'static str) {
         match self {
             Self::System => ("system_interval_days", "system_last_auto_update"),
-            Self::Flatpaks => ("flatpak_interval_days", "flatpak_last_auto_update"),
+            Self::Flatpaks => ("flatpak_interval_days", "flatpak_last_installed_update"),
             Self::AppImages => ("interval_days", "last_auto_update"),
         }
     }
@@ -504,7 +506,10 @@ impl Source {
 }
 
 fn read_schedule(source: Source) -> (u64, u64) {
-    let state = update_state();
+    schedule_from_state(source, &update_state())
+}
+
+fn schedule_from_state(source: Source, state: &serde_json::Value) -> (u64, u64) {
     let (interval, last) = source.schedule_keys();
     let days = state[interval]
         .as_u64()
@@ -515,56 +520,79 @@ fn read_schedule(source: Source) -> (u64, u64) {
         })
         .filter(|days| UPDATE_INTERVAL_DAYS.contains(days))
         .unwrap_or(1);
-    let last_run = state[last]
-        .as_u64()
-        .or_else(|| {
-            (source != Source::System)
-                .then(|| state["last_auto_update"].as_u64())
-                .flatten()
-        })
-        .unwrap_or(0);
+    let last_run = state[last].as_u64().unwrap_or(0);
     (days, last_run)
 }
 
-// Freeze the previous shared schedule before either preference is changed.
+// Keep the previous shared frequency, but only successful Flatpak
+// installations count toward the new interval.
 fn migrate_schedule() {
-    let mut state = update_state();
-    let (interval, last) = Source::Flatpaks.schedule_keys();
-    if state[interval].is_null() || state[last].is_null() {
-        let (days, last_run) = read_schedule(Source::Flatpaks);
-        state[interval] = serde_json::json!(days);
-        state[last] = serde_json::json!(last_run);
-        save_update_state(state);
-    }
+    let (interval, _) = Source::Flatpaks.schedule_keys();
+    edit_update_state(|state| {
+        if state[interval].is_null() {
+            let (days, _) = schedule_from_state(Source::Flatpaks, state);
+            state[interval] = serde_json::json!(days);
+        }
+    });
 }
 
 fn update_state() -> serde_json::Value {
-    fs::read_to_string(schedule_path())
+    read_update_state(&schedule_path())
+}
+
+fn read_update_state(path: &std::path::Path) -> serde_json::Value {
+    fs::read_to_string(path)
         .ok()
         .and_then(|contents| serde_json::from_str(&contents).ok())
         .filter(serde_json::Value::is_object)
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
-fn save_update_state(value: serde_json::Value) {
-    let path = schedule_path();
-    if let Some(parent) = path.parent() {
-        if fs::create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    let temporary = path.with_extension("json.tmp");
-    if fs::write(&temporary, value.to_string()).is_ok() {
-        let _ = fs::rename(temporary, path);
-    }
+fn edit_update_state(edit: impl FnOnce(&mut serde_json::Value)) {
+    let _ = edit_update_state_file(&schedule_path(), edit);
 }
 
-fn write_schedule(source: Source, days: u64, last_run: u64) {
-    let mut state = update_state();
-    let (interval, last) = source.schedule_keys();
-    state[interval] = serde_json::json!(days);
-    state[last] = serde_json::json!(last_run);
-    save_update_state(state);
+fn edit_update_state_file(
+    path: &std::path::Path,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    FileExt::lock_exclusive(&lock)?;
+    let previous = read_update_state(path);
+    let mut state = previous.clone();
+    edit(&mut state);
+    if state == previous {
+        return Ok(());
+    }
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, state.to_string())?;
+    fs::rename(temporary, path)
+}
+
+fn set_update_interval(source: Source, days: u64) {
+    edit_update_state(|state| {
+        let (interval, last) = source.schedule_keys();
+        let (previous, _) = schedule_from_state(source, state);
+        state[interval] = serde_json::json!(days);
+        if previous == 0 && days > 0 {
+            state[last] = serde_json::json!(0);
+        }
+        if source == Source::Flatpaks {
+            state["flatpak_last_attempt"] = serde_json::Value::Null;
+        }
+    });
+}
+
+fn mark_update_installed(source: Source) {
+    edit_update_state(|state| state[source.schedule_keys().1] = serde_json::json!(now_epoch()));
 }
 
 fn check_key(source: Source) -> &'static str {
@@ -577,20 +605,23 @@ fn check_key(source: Source) -> &'static str {
 
 fn last_check_time(source: Source) -> String {
     let timestamp = update_state()[check_key(source)].as_i64();
-    let formatted = timestamp
-        .and_then(|timestamp| glib::DateTime::from_unix_local(timestamp).ok())
-        .and_then(|date| date.format("%x %H:%M").ok())
-        .map(|date| date.to_string());
+    let formatted = format_update_time(timestamp);
     formatted.map_or_else(
         || tr("Not checked yet").to_owned(),
         |time| tr("Last checked: {time}").replace("{time}", &time),
     )
 }
 
+fn format_update_time(timestamp: Option<i64>) -> Option<String> {
+    timestamp
+        .filter(|timestamp| *timestamp > 0)
+        .and_then(|timestamp| glib::DateTime::from_unix_local(timestamp).ok())
+        .and_then(|date| date.format("%x %H:%M").ok())
+        .map(|date| date.to_string())
+}
+
 fn record_last_check(source: Source, timestamp: u64) -> String {
-    let mut state = update_state();
-    state[check_key(source)] = serde_json::json!(timestamp);
-    save_update_state(state);
+    edit_update_state(|state| state[check_key(source)] = serde_json::json!(timestamp));
     last_check_time(source)
 }
 
@@ -704,8 +735,19 @@ fn ensure_auto_check_timer() {
     if AUTO_CHECK_TIMER_STARTED.with(|started| started.replace(true)) {
         return;
     }
-    glib::timeout_add_seconds_local(30 * 60, || {
-        refresh_visible_sections();
+    let mut last_refresh = Instant::now();
+    let mut flatpak_finished = update_state()["flatpak_last_attempt_finished"].as_u64();
+    glib::timeout_add_seconds_local(60, move || {
+        let finished = update_state()["flatpak_last_attempt_finished"].as_u64();
+        if finished != flatpak_finished {
+            flatpak_finished = finished;
+            invalidate_check(Source::Flatpaks);
+            refresh_visible_sections();
+        }
+        if last_refresh.elapsed() >= Duration::from_secs(30 * 60) {
+            last_refresh = Instant::now();
+            refresh_visible_sections();
+        }
         glib::ControlFlow::Continue
     });
 }
@@ -753,6 +795,57 @@ fn distribution_identity() -> (String, String) {
     (name, candidate)
 }
 
+const FLATPAK_RETRY_SECONDS: u64 = 15 * 60;
+
+fn flatpak_schedule_is_due(state: &serde_json::Value, now: u64) -> bool {
+    let (days, last_run) = schedule_from_state(Source::Flatpaks, state);
+    let last_attempt = state["flatpak_last_attempt"].as_u64().unwrap_or(0);
+    schedule_is_due(Source::Flatpaks, days, last_run, now)
+        && (last_attempt == 0 || last_attempt > now || now - last_attempt >= FLATPAK_RETRY_SECONDS)
+}
+
+fn apply_automatic_flatpaks(log: LogHandler) -> Result<()> {
+    let source = Source::Flatpaks;
+    let _operation = operation(&packlift_data_dir())?;
+    // Both the window and login process can submit a job. Only the one
+    // that acquires the lock and still has a due schedule will check.
+    let started = now_epoch();
+    if !flatpak_schedule_is_due(&update_state(), started) {
+        return Ok(());
+    }
+    edit_update_state(|state| state["flatpak_last_attempt"] = serde_json::json!(started));
+    let result = (|| -> Result<()> {
+        let runner = Runner::new(None, log)?;
+        runner.write("Checking Flatpak updates");
+        let pending = flatpak::pending_updates(&runner);
+        record_last_check(source, now_epoch());
+        let pending = pending?;
+        flatpak::install_updates(&runner, &pending.groups, true)?;
+        if !pending.failed_remotes.is_empty() {
+            return Err(PackliftError::Message(pending.failed_remotes.join("\n")));
+        }
+        if !pending.groups.is_empty() {
+            let remaining = flatpak::pending_updates(&runner)?;
+            if !remaining.failed_remotes.is_empty() {
+                return Err(PackliftError::Message(remaining.failed_remotes.join("\n")));
+            }
+            if !remaining.groups.is_empty() {
+                return Err(PackliftError::Message(
+                    tr("Some Flatpak updates are still pending.").into(),
+                ));
+            }
+            mark_update_installed(source);
+        }
+        Ok(())
+    })();
+    edit_update_state(|state| {
+        state["flatpak_auto_error"] =
+            serde_json::json!(result.as_ref().err().map(|error| error.to_string()));
+        state["flatpak_last_attempt_finished"] = serde_json::json!(now_epoch());
+    });
+    result
+}
+
 fn apply_due_update(source: Source, log: LogHandler) -> Result<()> {
     match source {
         Source::System => {
@@ -762,35 +855,7 @@ fn apply_due_update(source: Source, log: LogHandler) -> Result<()> {
                 apply_with_mode(&available.backend, log, true)?;
             }
         }
-        Source::Flatpaks => {
-            let _operation = operation(&packlift_data_dir())?;
-            let runner = Runner::new(None, log)?;
-            runner.write("Checking Flatpak updates");
-            let mut errors = Vec::new();
-            for (scope, stage) in [
-                ("--user", "Updating Flatpaks for my account"),
-                ("--system", "Updating system Flatpaks"),
-            ] {
-                runner.write(stage);
-                if let Err(error) = runner.run(
-                    &command(&[
-                        "flatpak",
-                        "update",
-                        scope,
-                        "--noninteractive",
-                        "--assumeyes",
-                    ]),
-                    false,
-                    true,
-                    true,
-                ) {
-                    errors.push(error.to_string());
-                }
-            }
-            if !errors.is_empty() {
-                return Err(PackliftError::Message(errors.join("\n")));
-            }
-        }
+        Source::Flatpaks => apply_automatic_flatpaks(log)?,
         Source::AppImages => {
             let runner = Runner::new(None, log.clone())?;
             let available = check_appimages(&runner)?;
@@ -802,41 +867,68 @@ fn apply_due_update(source: Source, log: LogHandler) -> Result<()> {
     Ok(())
 }
 
+fn schedule_is_due(source: Source, days: u64, last_run: u64, now: u64) -> bool {
+    let schedule_jitter = match source {
+        Source::System => 131,
+        Source::Flatpaks => 0,
+        Source::AppImages => 419,
+    };
+    days > 0
+        && (last_run == 0
+            || last_run > now
+            || now - last_run
+                >= days * 24 * 60 * 60
+                    + if schedule_jitter == 0 {
+                        0
+                    } else {
+                        schedule_jitter + last_run % 127
+                    })
+}
+
 fn schedule_due_updates(app: &gtk::Application) {
     let now = now_epoch();
-    if !automatic_updates_can_use_network() || running_on_battery() {
+    if !automatic_updates_can_use_network() {
         return;
     }
-    for source in [Source::System, Source::Flatpaks, Source::AppImages] {
+    let battery = running_on_battery();
+    for source in [Source::Flatpaks, Source::System, Source::AppImages] {
+        if battery && source != Source::Flatpaks {
+            continue;
+        }
         if source == Source::System && BACKGROUND_SYSTEM_CHECK_RUNNING.with(Cell::get) {
             continue;
         }
         if matches!(source, Source::System | Source::Flatpaks) && !host_access_available() {
             continue;
         }
-        let (days, last_run) = read_schedule(source);
-        let schedule_jitter = match source {
-            Source::System => 131,
-            Source::Flatpaks => 173,
-            Source::AppImages => 419,
-        } + last_run % 127;
-        if days == 0
-            || (last_run != 0
-                && now.saturating_sub(last_run) < days * 24 * 60 * 60 + schedule_jitter)
-        {
+        let state = update_state();
+        let (days, last_run) = schedule_from_state(source, &state);
+        let due = if source == Source::Flatpaks {
+            flatpak_schedule_is_due(&state, now)
+        } else {
+            schedule_is_due(source, days, last_run, now)
+        };
+        if !due {
             continue;
         }
         let title = source.auto_title();
         if operations_ui::has_active_title(title)
+            || (source == Source::Flatpaks
+                && operations_ui::has_active_title(tr("Updating Flatpaks")))
             || (source == Source::AppImages
                 && operations_ui::has_active_title(tr("Updating AppImages")))
         {
             continue;
         }
+        let retry = if source == Source::Flatpaks {
+            FLATPAK_RETRY_SECONDS
+        } else {
+            60 * 60
+        };
         let retry_later = AUTO_RETRY.with_borrow(|attempts| {
             attempts
                 .get(&source)
-                .is_some_and(|last| last.elapsed() < Duration::from_secs(60 * 60))
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(retry))
         });
         if retry_later {
             continue;
@@ -847,8 +939,8 @@ fn schedule_due_updates(app: &gtk::Application) {
             title,
             move |log| apply_due_update(source, log).map(|_| None),
             move |result| {
-                if result.is_ok() {
-                    write_schedule(source, read_schedule(source).0, now_epoch());
+                if source != Source::Flatpaks && result.is_ok() {
+                    mark_update_installed(source);
                 }
                 invalidate_check(source);
                 refresh_visible_sections();
@@ -1068,112 +1160,31 @@ fn check_appimages(runner: &Runner) -> Result<Available> {
     })
 }
 
-fn check_flatpaks(runner: &Runner, scope: &'static str) -> Result<Available> {
-    let installed = runner.capture(
-        &command(&["flatpak", "list", scope, "--columns=origin,ref"]),
-        false,
-    )?;
-    let mut origins = BTreeMap::<&str, BTreeSet<&str>>::new();
-    for line in installed.lines() {
-        let mut columns = line.split_whitespace();
-        if let (Some(origin), Some(reference)) = (columns.next(), columns.next()) {
-            origins
-                .entry(origin)
-                .or_default()
-                .insert(flatpak_ref(reference));
-        }
-    }
-    let mut updates = BTreeSet::new();
-    let mut app_names = BTreeSet::new();
-    let mut runtime_updates = 0;
-    let mut failed_remotes = Vec::new();
-    for (origin, installed) in origins {
-        match runner.capture(
-            &command(&[
-                "flatpak",
-                "remote-ls",
-                scope,
-                "--updates",
-                "--columns=ref",
-                "--",
-                origin,
-            ]),
-            false,
-        ) {
-            Ok(output) => {
-                for reference in output
-                    .split_whitespace()
-                    .filter(|reference| installed.contains(flatpak_ref(reference)))
-                {
-                    updates.insert(reference.to_owned());
-                    if let Some(app_ref) = reference.strip_prefix("app/") {
-                        if let Some(name) = app_ref.split('/').next() {
-                            app_names.insert(name.to_owned());
-                        }
-                    } else if reference.starts_with("runtime/") {
-                        runtime_updates += 1;
-                    }
-                }
-            }
-            Err(_) => failed_remotes.push(origin.to_owned()),
-        }
-    }
-    Ok(Available {
-        available: !updates.is_empty(),
-        backend: Backend::Flatpak(scope, updates.into_iter().collect()),
-        packages: app_names.into_iter().collect(),
-        runtime_updates,
-        failed_remotes,
-        unsupported: 0,
-        supported: 0,
-    })
-}
-
 fn check_all_flatpaks(runner: &Runner) -> Result<Available> {
-    let mut scopes = Vec::new();
+    let pending = flatpak::pending_updates(runner)?;
     let mut packages = BTreeSet::new();
     let mut runtime_updates = 0;
-    let mut failed_remotes = Vec::new();
-    let mut errors = Vec::new();
-    for scope in ["--user", "--system"] {
-        match check_flatpaks(runner, scope) {
-            Ok(result) => {
-                packages.extend(result.packages);
-                runtime_updates += result.runtime_updates;
-                failed_remotes.extend(
-                    result
-                        .failed_remotes
-                        .into_iter()
-                        .map(|remote| format!("{scope}: {remote}")),
-                );
-                if let Backend::Flatpak(scope, refs) = result.backend {
-                    scopes.push((scope, refs));
-                }
+    for group in &pending.groups {
+        for reference in &group.refs {
+            if let Some(id) = reference
+                .strip_prefix("app/")
+                .and_then(|app| app.split('/').next())
+            {
+                packages.insert(id.to_owned());
+            } else if reference.starts_with("runtime/") {
+                runtime_updates += 1;
             }
-            Err(error) => errors.push(format!("{scope}: {error}")),
         }
     }
-    failed_remotes.extend(errors);
-    if scopes.is_empty() {
-        return Err(PackliftError::Message(failed_remotes.join("\n")));
-    }
-    let available = scopes.iter().any(|(_, refs)| !refs.is_empty());
     Ok(Available {
-        backend: Backend::Flatpaks(scopes),
-        available,
+        available: !pending.groups.is_empty(),
+        backend: Backend::Flatpaks(pending.groups),
         packages: packages.into_iter().collect(),
         runtime_updates,
-        failed_remotes,
+        failed_remotes: pending.failed_remotes,
         unsupported: 0,
         supported: 0,
     })
-}
-
-fn flatpak_ref(reference: &str) -> &str {
-    reference
-        .strip_prefix("app/")
-        .or_else(|| reference.strip_prefix("runtime/"))
-        .unwrap_or(reference)
 }
 
 fn apply(backend: &Backend, log: LogHandler) -> Result<()> {
@@ -1202,26 +1213,7 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
             };
             runner.run(&args, false, true, true)?;
         }
-        Backend::Flatpak(scope, refs) => {
-            if !refs.is_empty() {
-                runner.run(
-                    &command(&["flatpak", "update", scope, "--assumeyes"]),
-                    false,
-                    true,
-                    true,
-                )?;
-            }
-        }
-        Backend::Flatpaks(scopes) => {
-            for (scope, _) in scopes.iter().filter(|(_, refs)| !refs.is_empty()) {
-                runner.run(
-                    &command(&["flatpak", "update", scope, "--assumeyes"]),
-                    false,
-                    true,
-                    true,
-                )?;
-            }
-        }
+        Backend::Flatpaks(groups) => flatpak::install_updates(&runner, groups, noninteractive)?,
         Backend::AppImages(updater, paths) => {
             let registry = packlift::system::Registry::new(&runner.data)?;
             let records = registry.apps()?;
@@ -1910,15 +1902,39 @@ impl Section {
 
     fn show_result(&self, result: &CheckResult, checked_at: &str) {
         self.busy.set(false);
-        self.last_checked.set_text(checked_at);
+        let flatpak_state = (self.source == Source::Flatpaks).then(update_state);
+        let last_installed = flatpak_state.as_ref().and_then(|state| {
+            format_update_time(state[Source::Flatpaks.schedule_keys().1].as_i64())
+        });
+        let checked_at = last_installed.map_or_else(
+            || checked_at.to_owned(),
+            |time| {
+                format!(
+                    "{checked_at}\n{}",
+                    tr("Last installed: {time}").replace("{time}", &time)
+                )
+            },
+        );
+        self.last_checked.set_text(&checked_at);
         match result {
             Ok(result) => {
                 *self.backend.borrow_mut() = result.available.then_some(result.backend.clone());
                 let partial = !result.failed_remotes.is_empty();
                 let unsupported =
                     matches!(self.source, Source::AppImages) && result.unsupported > 0;
-                self.warning.set_visible(partial || unsupported);
                 let mut warnings = Vec::new();
+                let mut diagnostics = result.failed_remotes.clone();
+                if let Some(error) = flatpak_state.as_ref().and_then(|state| {
+                    (schedule_from_state(Source::Flatpaks, state).0 > 0)
+                        .then(|| state["flatpak_auto_error"].as_str())
+                        .flatten()
+                }) {
+                    warnings.push(
+                        tr("Automatic Flatpak updates could not finish. Packlift will try again.")
+                            .to_owned(),
+                    );
+                    diagnostics.push(error.to_owned());
+                }
                 if partial {
                     warnings.push(if matches!(self.source, Source::Flatpaks) {
                         tr("Some Flatpak repositories could not be checked.").to_owned()
@@ -1933,6 +1949,12 @@ impl Section {
                     );
                 }
                 self.warning.set_text(&warnings.join("\n"));
+                self.warning.set_visible(!warnings.is_empty());
+                self.warning.set_tooltip_text(
+                    (!diagnostics.is_empty())
+                        .then(|| diagnostics.join("\n"))
+                        .as_deref(),
+                );
                 let status = if result.available && matches!(self.source, Source::Flatpaks) {
                     format_flatpak_status(result)
                 } else if result.available {
@@ -1973,9 +1995,7 @@ impl Section {
                 self.details.set_text(&lines.join("\n"));
                 self.details
                     .set_visible(!lines.is_empty() && matches!(self.source, Source::AppImages));
-                self.update.set_visible(
-                    result.available && matches!(self.source, Source::System | Source::AppImages),
-                );
+                self.update.set_visible(result.available);
                 self.last_checked
                     .set_visible(!(self.source == Source::System && result.available));
             }
@@ -2018,11 +2038,12 @@ impl Section {
                     completed.status.set_text(&error.to_string());
                 } else {
                     *completed.backend.borrow_mut() = None;
-                    write_schedule(
-                        completed.source,
-                        read_schedule(completed.source).0,
-                        now_epoch(),
-                    );
+                    if completed.source == Source::Flatpaks {
+                        edit_update_state(|state| {
+                            state["flatpak_auto_error"] = serde_json::Value::Null
+                        });
+                    }
+                    mark_update_installed(completed.source);
                     invalidate_check(completed.source);
                 }
             },
@@ -2048,7 +2069,7 @@ fn automatic_preferences(source: Source) -> gtk::Box {
         Source::System => {
             tr("Checks and installs system updates while Packlift is open. Some updates may require a restart.")
         }
-        Source::Flatpaks => tr("Updates apps and runtimes while Packlift is open."),
+        Source::Flatpaks => tr("Updates Flatpak apps and runtimes in the background while Packlift is running."),
         Source::AppImages => tr("Updates supported AppImages while Packlift is open."),
     };
     let row = adw::SwitchRow::builder()
@@ -2135,12 +2156,18 @@ fn automatic_preferences(source: Source) -> gtk::Box {
             };
             frequency.set_sensitive(days > 0);
             migrate_schedule();
-            let (_, last_run) = read_schedule(source);
-            write_schedule(source, days, last_run);
+            set_update_interval(source, days);
             if days == 0 {
                 operations_ui::cancel_queued(source.auto_title());
             } else {
                 AUTO_RETRY.with_borrow_mut(|attempts| attempts.remove(&source));
+                if let Some(app) = row
+                    .root()
+                    .and_downcast::<gtk::Window>()
+                    .and_then(|window| window.application())
+                {
+                    schedule_due_updates(&app);
+                }
             }
         }
     });
@@ -2355,6 +2382,93 @@ pub(super) fn attach(
         glib::Propagation::Proceed
     });
     toolbar.add_controller(keys);
+}
+
+#[cfg(test)]
+mod flatpak_update_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_and_empty_flatpak_checks_do_not_consume_the_daily_installation_slot() {
+        let now = 100_000;
+        let mut state = serde_json::json!({
+            "flatpak_interval_days": 1,
+            "last_auto_update": now,
+            "flatpak_last_auto_update": now,
+        });
+        assert!(flatpak_schedule_is_due(&state, now));
+        state["flatpak_last_attempt"] = serde_json::json!(now);
+        assert!(!flatpak_schedule_is_due(
+            &state,
+            now + FLATPAK_RETRY_SECONDS - 1
+        ));
+        assert!(flatpak_schedule_is_due(&state, now + FLATPAK_RETRY_SECONDS));
+        state["flatpak_last_installed_update"] = serde_json::json!(now);
+        assert!(!flatpak_schedule_is_due(&state, now + 86_399));
+        assert!(flatpak_schedule_is_due(&state, now + 86_400));
+        state["flatpak_interval_days"] = serde_json::json!(0);
+        assert!(!flatpak_schedule_is_due(&state, now + 86_400));
+    }
+
+    #[test]
+    fn background_and_window_writes_preserve_each_others_update_state() {
+        let folder =
+            std::env::temp_dir().join(format!("packlift-update-state-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("updates.json");
+        let background = path.clone();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let worker_gate = gate.clone();
+        let worker = std::thread::spawn(move || {
+            worker_gate.wait();
+            edit_update_state_file(&background, |state| {
+                state["flatpak_last_attempt"] = serde_json::json!(3);
+            })
+            .unwrap();
+        });
+        gate.wait();
+        edit_update_state_file(&path, |state| {
+            state["flatpak_interval_days"] = serde_json::json!(7);
+        })
+        .unwrap();
+        worker.join().unwrap();
+        let state = read_update_state(&path);
+        assert_eq!(state["flatpak_last_attempt"], 3);
+        assert_eq!(state["flatpak_interval_days"], 7);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn available_flatpak_updates_show_a_manual_button_even_after_a_partial_check() {
+        crate::with_gtk_test(|| {
+            let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let window = adw::ApplicationWindow::builder().build();
+            let section = Section::new(
+                Source::Flatpaks,
+                "Flatpak",
+                "system-software-update",
+                &panel,
+                &window,
+            );
+            let result = Ok(Available {
+                available: true,
+                backend: Backend::Flatpaks(vec![UpdateGroup {
+                    scope: "--user",
+                    origin: "flathub".into(),
+                    refs: vec!["app/org.example.App/x86_64/stable".into()],
+                }]),
+                packages: vec!["org.example.App".into()],
+                runtime_updates: 0,
+                failed_remotes: vec!["--system: offline".into()],
+                unsupported: 0,
+                supported: 0,
+            });
+            section.show_result(&result, "Checked");
+            assert!(section.update.is_visible());
+            assert!(section.warning.is_visible());
+            assert!(section.backend.borrow().is_some());
+        });
+    }
 }
 
 #[cfg(test)]

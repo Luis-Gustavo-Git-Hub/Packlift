@@ -341,6 +341,7 @@ Checking for updates…|Verificando atualizações…|Buscando actualizaciones�
 Updates available|Atualizações disponíveis|Actualizaciones disponibles|Доступны обновления|有可用更新
 Not checked yet|Ainda não verificado|Aún no se ha comprobado|Ещё не проверялось|尚未检查
 Last checked: {time}|Última verificação: {time}|Última comprobación: {time}|Последняя проверка: {time}|上次检查：{time}
+Last installed: {time}|Última atualização instalada: {time}|Última actualización instalada: {time}|Последняя установка: {time}|上次安装：{time}
 1 app needs updates|1 app precisa de atualização|1 aplicación necesita actualizarse|Требуется обновить 1 приложение|1 个应用需要更新
 {count} apps need updates|{count} apps precisam de atualização|{count} aplicaciones necesitan actualizarse|Требуется обновить приложений: {count}|{count} 个应用需要更新
 1 runtime update available|1 atualização de runtime disponível|Hay 1 actualización de runtime disponible|Доступно 1 обновление среды выполнения|有 1 个运行时更新
@@ -353,6 +354,8 @@ Flatpaks for my account|Flatpaks da minha conta|Flatpaks de mi cuenta|Flatpak м
 Could not check for updates. See the Packlift log.|Não foi possível verificar as atualizações. Consulte o registro do Packlift.|No se pudieron buscar actualizaciones. Consulta el registro de Packlift.|Не удалось проверить обновления. См. журнал Packlift.|无法检查更新。请查看 Packlift 日志。
 Update check incomplete|Verificação incompleta|Comprobación incompleta|Проверка обновлений не завершена|更新检查未完成
 Some Flatpak repositories could not be checked.|Não foi possível consultar algumas origens Flatpak.|No se pudieron comprobar algunos repositorios Flatpak.|Не удалось проверить некоторые репозитории Flatpak.|无法检查部分 Flatpak 软件源。
+Automatic Flatpak updates could not finish. Packlift will try again.|A atualização automática do Flatpak não terminou. O Packlift vai tentar de novo.|La actualización automática de Flatpak no terminó. Packlift volverá a intentarlo.|Не удалось завершить автообновление Flatpak. Packlift повторит попытку.|Flatpak 自动更新未完成。Packlift 将重试。
+Some Flatpak updates are still pending.|Ainda há atualizações Flatpak pendentes.|Todavía hay actualizaciones de Flatpak pendientes.|Некоторые обновления Flatpak ещё не установлены.|仍有待安装的 Flatpak 更新。
 AppImages|AppImages|AppImages|AppImage|AppImage
 AppImage update support is unavailable.|O suporte a atualizações de AppImage não está disponível.|La compatibilidad con actualizaciones de AppImage no está disponible.|Поддержка обновлений AppImage недоступна.|AppImage 更新支持不可用。
 Some AppImages could not be checked.|Não foi possível verificar alguns AppImages.|No se pudieron comprobar algunas AppImages.|Не удалось проверить некоторые AppImage.|无法检查部分 AppImage。
@@ -449,6 +452,7 @@ Automatic Flatpak updates|Atualizações automáticas de Flatpak|||
 Automatic AppImage updates|Atualizações automáticas de AppImage|||
 Automatic system updates|Atualizações automáticas do sistema|||
 Updates apps and runtimes while Packlift is open.|Atualiza apps e runtimes enquanto o Packlift está aberto.|||
+Updates Flatpak apps and runtimes in the background while Packlift is running.|Atualiza apps e runtimes Flatpak em segundo plano enquanto o Packlift está em execução.|||
 Updates supported AppImages while Packlift is open.|Atualiza AppImages compatíveis enquanto o Packlift está aberto.|||
 Checks and installs system updates while Packlift is open. Some updates may require a restart.|Verifica e instala atualizações do sistema enquanto o Packlift está aberto. Algumas podem exigir uma reinicialização.|||
 Checking for system updates|Verificando atualizações do sistema|||
