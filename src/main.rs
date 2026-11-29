@@ -3157,6 +3157,7 @@ mod package_review_tests {
         let app = adw::Application::builder().application_id(app_id).build();
         app.register(None::<&gio::Cancellable>).unwrap();
         let window = package_review_window(&app);
+        window.set_widget_name("packlift-package-review");
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&adw::HeaderBar::new());
         let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
