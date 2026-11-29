@@ -1118,7 +1118,7 @@ impl Installer {
         }
         if !installed || repair {
             let needs_apt_i386 = plan.manager == "apt"
-                && (!container.is_empty()
+                && (package.architecture == "i386"
                     || plan.multilib
                     || package
                         .requires
@@ -1159,9 +1159,10 @@ fi"#
                     self.runner.write(
                         "Arch package indexes are old. Packlift will not run a partial pacman upgrade. Update the system with your system updater, then retry.",
                     );
+                } else if plan.manager == "apt" {
+                    refresh_apt_indexes(&self.runner, &container, needs_apt_i386)?;
                 } else {
                     let refresh: &[&str] = match plan.manager.as_str() {
-                        "apt" => &["apt-get", "update", "--error-on=any"],
                         "dnf" => &["dnf", "makecache", "--refresh"],
                         "zypper" => &["zypper", "--non-interactive", "refresh"],
                         "pacman" => &["pacman", "-Syu", "--noconfirm"],
@@ -4055,6 +4056,67 @@ fn elevated(runner: &Runner, container: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn apt_refresh_command(toolbox_architecture: Option<&str>, include_i386: bool) -> Vec<String> {
+    let mut command = vec!["apt-get".into()];
+    if let Some(native_architecture) = toolbox_architecture {
+        command.extend([
+            "-o".into(),
+            "Acquire::Languages=none".into(),
+            "-o".into(),
+            "Acquire::IndexTargets::deb::Commands::DefaultEnabled=false".into(),
+            "-o".into(),
+            format!("APT::Architectures={native_architecture}"),
+        ]);
+        if include_i386 && native_architecture != "i386" {
+            command.extend(["-o".into(), "APT::Architectures=i386".into()]);
+        }
+    }
+    command.extend(["update".into(), "--error-on=any".into()]);
+    command
+}
+
+fn apt_toolbox_cleanup_commands() -> [Vec<String>; 2] {
+    [
+        vec!["apt-get".into(), "clean".into()],
+        vec![
+            "sh".into(),
+            "-ec".into(),
+            "rm -rf /var/lib/apt/lists/*".into(),
+        ],
+    ]
+}
+
+fn refresh_apt_indexes(runner: &Runner, container: &str, include_i386: bool) -> Result<()> {
+    let toolbox_architecture = if !container.is_empty() {
+        for command in apt_toolbox_cleanup_commands() {
+            elevated(runner, container, &command)?;
+        }
+        let architecture = package_capture(
+            runner,
+            container,
+            &["dpkg".into(), "--print-architecture".into()],
+        )?;
+        let architecture = architecture.trim();
+        if architecture.is_empty()
+            || !architecture
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        {
+            return Err(PackliftError::Message(
+                "Could not determine the Toolbox package architecture.".into(),
+            ));
+        }
+        Some(architecture.to_owned())
+    } else {
+        None
+    };
+    elevated(
+        runner,
+        container,
+        &apt_refresh_command(toolbox_architecture.as_deref(), include_i386),
+    )
+}
+
 fn package_target(package: &Package, manager: &str) -> String {
     match manager {
         "apt" if package.architecture != "all" => {
@@ -4204,11 +4266,7 @@ echo "$arch"
                             "apt-file".into(),
                         ],
                     )?;
-                    elevated(
-                        runner,
-                        container,
-                        &["apt-get".into(), "update".into(), "--error-on=any".into()],
-                    )?;
+                    refresh_apt_indexes(runner, container, arch == "i386")?;
                     file_index_ready = true;
                 }
                 let triplet = if arch == "i386" {
@@ -5353,6 +5411,67 @@ fn find_dir_binary(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{desktop_exec, ico_to_png, windows_desktop_command};
+
+    #[test]
+    fn toolbox_apt_refresh_clears_old_caches_and_skips_optional_indexes() {
+        use super::{apt_refresh_command, apt_toolbox_cleanup_commands};
+
+        assert_eq!(
+            apt_toolbox_cleanup_commands(),
+            [
+                vec!["apt-get", "clean"],
+                vec!["sh", "-ec", "rm -rf /var/lib/apt/lists/*"],
+            ]
+        );
+        assert_eq!(
+            apt_refresh_command(Some("amd64"), false),
+            [
+                "apt-get",
+                "-o",
+                "Acquire::Languages=none",
+                "-o",
+                "Acquire::IndexTargets::deb::Commands::DefaultEnabled=false",
+                "-o",
+                "APT::Architectures=amd64",
+                "update",
+                "--error-on=any",
+            ]
+        );
+        assert_eq!(
+            apt_refresh_command(Some("amd64"), true),
+            [
+                "apt-get",
+                "-o",
+                "Acquire::Languages=none",
+                "-o",
+                "Acquire::IndexTargets::deb::Commands::DefaultEnabled=false",
+                "-o",
+                "APT::Architectures=amd64",
+                "-o",
+                "APT::Architectures=i386",
+                "update",
+                "--error-on=any",
+            ]
+        );
+        assert_eq!(
+            apt_refresh_command(Some("i386"), true),
+            [
+                "apt-get",
+                "-o",
+                "Acquire::Languages=none",
+                "-o",
+                "Acquire::IndexTargets::deb::Commands::DefaultEnabled=false",
+                "-o",
+                "APT::Architectures=i386",
+                "update",
+                "--error-on=any",
+            ]
+        );
+        assert_eq!(
+            apt_refresh_command(None, false),
+            ["apt-get", "update", "--error-on=any"]
+        );
+    }
 
     #[test]
     fn window_shortcuts_keep_the_menu_icon_and_follow_wine_and_appimage_identities() {
