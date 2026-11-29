@@ -64,6 +64,7 @@ impl AppImageUpdate {
 struct Available {
     backend: Backend,
     available: bool,
+    reboot_required: bool,
     packages: Vec<String>,
     runtime_updates: usize,
     failed_remotes: Vec<String>,
@@ -727,9 +728,16 @@ fn check_system(runner: &Runner) -> Result<Available> {
                 })
         }
     };
+    let reboot_required = match updater {
+        SystemUpdater::RpmOstree => runner
+            .capture(&system_command(&["rpm-ostree", "status", "--json"]), false)
+            .is_ok_and(|status| rpm_ostree_has_staged_deployment(&status)),
+        SystemUpdater::PackageKit => packagekit_reboot_required(runner),
+    };
     Ok(Available {
         backend: Backend::System(updater),
         available,
+        reboot_required,
         packages: if available {
             vec![tr("System update").to_owned()]
         } else {
@@ -740,6 +748,40 @@ fn check_system(runner: &Runner) -> Result<Available> {
         unsupported: 0,
         supported: 1,
     })
+}
+
+fn rpm_ostree_has_staged_deployment(status: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(status)
+        .ok()
+        .and_then(|status| status["deployments"].as_array().cloned())
+        .is_some_and(|deployments| {
+            deployments
+                .iter()
+                .any(|deployment| deployment["staged"].as_bool() == Some(true))
+        })
+}
+
+fn packagekit_reboot_required(runner: &Runner) -> bool {
+    if runner
+        .run(
+            &system_command(&["test", "-e", "/run/reboot-required"]),
+            false,
+            true,
+            false,
+        )
+        .is_ok_and(|output| output.status.success())
+    {
+        return true;
+    }
+    runner.available("needs-restarting")
+        && runner
+            .run(
+                &system_command(&["needs-restarting", "-r"]),
+                false,
+                true,
+                false,
+            )
+            .is_ok_and(|output| output.status.code() == Some(1))
 }
 
 fn register_update_sections(sections: &[Rc<Section>]) {
@@ -1190,6 +1232,7 @@ fn check_appimages(runner: &Runner) -> Result<Available> {
             updates,
         ),
         available: !names.is_empty(),
+        reboot_required: false,
         packages: names,
         runtime_updates: 0,
         failed_remotes: failed,
@@ -1216,6 +1259,7 @@ fn check_all_flatpaks(runner: &Runner) -> Result<Available> {
     }
     Ok(Available {
         available: !pending.groups.is_empty(),
+        reboot_required: false,
         backend: Backend::Flatpaks(pending.groups),
         packages: packages.into_iter().collect(),
         runtime_updates,
@@ -1814,6 +1858,7 @@ struct Section {
     warning: gtk::Label,
     update: gtk::Button,
     busy: Cell<bool>,
+    reboot_required: Cell<bool>,
     backend: RefCell<Option<Backend>>,
 }
 
@@ -1883,6 +1928,7 @@ impl Section {
             warning,
             update,
             busy: Cell::new(false),
+            reboot_required: Cell::new(false),
             backend: RefCell::new(None),
         });
         let weak = Rc::downgrade(&section);
@@ -1994,6 +2040,8 @@ impl Section {
         self.last_checked.set_text(&checked_at);
         match result {
             Ok(result) => {
+                self.reboot_required
+                    .set(self.source == Source::System && result.reboot_required);
                 *self.backend.borrow_mut() = result.available.then_some(result.backend.clone());
                 let partial = !result.failed_remotes.is_empty();
                 let unsupported =
@@ -2031,7 +2079,9 @@ impl Section {
                         .then(|| diagnostics.join("\n"))
                         .as_deref(),
                 );
-                let status = if result.available && matches!(self.source, Source::Flatpaks) {
+                let status = if self.source == Source::System && result.reboot_required {
+                    tr("System restart required").to_owned()
+                } else if result.available && matches!(self.source, Source::Flatpaks) {
                     format_flatpak_status(result)
                 } else if result.available {
                     match self.source {
@@ -2074,10 +2124,17 @@ impl Section {
                 self.update
                     .set_visible(result.available || self.source == Source::System);
                 if self.source == Source::System {
+                    self.update.set_label(if result.reboot_required {
+                        tr("Reboot")
+                    } else {
+                        tr("Update system")
+                    });
                     self.update.set_sensitive(!system_update_running());
                 }
-                self.last_checked
-                    .set_visible(!(self.source == Source::System && result.available));
+                self.last_checked.set_visible(
+                    !(self.source == Source::System
+                        && (result.available || result.reboot_required)),
+                );
             }
             Err(error) => {
                 *self.backend.borrow_mut() = None;
@@ -2089,6 +2146,10 @@ impl Section {
     }
 
     fn start_update(self: &Rc<Self>, app: &gtk::Application) {
+        if self.source == Source::System && self.reboot_required.get() {
+            self.start_reboot(app);
+            return;
+        }
         let title = match self.source {
             Source::System => tr("Updating system"),
             Source::Flatpaks => tr("Updating Flatpaks"),
@@ -2151,11 +2212,44 @@ impl Section {
             },
         );
     }
+
+    fn start_reboot(self: &Rc<Self>, app: &gtk::Application) {
+        let title = tr("Restarting system");
+        if operations_ui::has_active_title(title) || self.busy.replace(true) {
+            return;
+        }
+        self.status.set_text(tr("Restarting system…"));
+        self.update.set_sensitive(false);
+        let completed = self.clone();
+        let released = self.clone();
+        operations_ui::submit(
+            app,
+            title,
+            move |log| {
+                let runner = Runner::new(None, log)?;
+                runner.write("Requesting a system reboot");
+                runner.start_detached(&system_command(&["systemctl", "reboot"]))?;
+                Ok(None)
+            },
+            move |result| match result {
+                Ok(_) => invalidate_check(Source::System),
+                Err(error) => completed.status.set_text(&error.to_string()),
+            },
+            move || {
+                released.busy.set(false);
+                released.update.set_sensitive(!system_update_running());
+                if released.status.text() == tr("Restarting system…") {
+                    released.refresh();
+                }
+            },
+        );
+    }
 }
 
 fn system_update_running() -> bool {
     operations_ui::background_system_update_running()
         || operations_ui::has_active_title(tr("Updating system"))
+        || operations_ui::has_active_title(tr("Restarting system"))
         || operations_ui::has_active_title(Source::System.auto_title())
 }
 
@@ -2546,6 +2640,7 @@ mod flatpak_update_tests {
             section.show_result(
                 &Ok(Available {
                     available: false,
+                    reboot_required: false,
                     backend: Backend::System(SystemUpdater::RpmOstree),
                     packages: vec![],
                     runtime_updates: 0,
@@ -2563,6 +2658,44 @@ mod flatpak_update_tests {
     }
 
     #[test]
+    fn staged_rpm_ostree_deployment_replaces_update_button_with_reboot() {
+        crate::with_gtk_test(|| {
+            let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let window = adw::ApplicationWindow::builder().build();
+            let section = Section::new(Source::System, "", "", &panel, &window);
+            section.show_result(
+                &Ok(Available {
+                    available: false,
+                    reboot_required: true,
+                    backend: Backend::System(SystemUpdater::RpmOstree),
+                    packages: vec![],
+                    runtime_updates: 0,
+                    failed_remotes: vec![],
+                    unsupported: 0,
+                    supported: 1,
+                }),
+                "Checked",
+            );
+            assert_eq!(section.update.label().as_deref(), Some(tr("Reboot")));
+            assert!(section.update.is_visible());
+            assert!(section.update.is_sensitive());
+            assert_eq!(section.status.text(), tr("System restart required"));
+            assert!(!section.last_checked.is_visible());
+        });
+    }
+
+    #[test]
+    fn rpm_ostree_status_reports_only_staged_deployments_as_reboot_required() {
+        assert!(rpm_ostree_has_staged_deployment(
+            r#"{"deployments":[{"checksum":"next","staged":true},{"checksum":"booted","staged":false}]}"#
+        ));
+        assert!(!rpm_ostree_has_staged_deployment(
+            r#"{"deployments":[{"checksum":"booted","staged":false}]}"#
+        ));
+        assert!(!rpm_ostree_has_staged_deployment("not json"));
+    }
+
+    #[test]
     fn available_flatpak_updates_show_a_manual_button_even_after_a_partial_check() {
         crate::with_gtk_test(|| {
             let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -2576,6 +2709,7 @@ mod flatpak_update_tests {
             );
             let result = Ok(Available {
                 available: true,
+                reboot_required: false,
                 backend: Backend::Flatpaks(vec![UpdateGroup {
                     scope: "--user",
                     origin: "flathub".into(),

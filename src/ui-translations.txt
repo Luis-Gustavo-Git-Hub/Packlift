@@ -337,6 +337,12 @@ Updates|Atualizações|Actualizaciones|Обновления|更新
 Update|Atualizar|Actualizar|Обновить|更新
 Update system|Atualizar sistema|Actualizar el sistema|Обновить систему|更新系统
 System is up to date.|O sistema está atualizado.|El sistema está actualizado.|Система обновлена.|系统已是最新版本。
+Reboot|Reiniciar|Reiniciar|Перезагрузить|重启
+System restart required|É necessário reiniciar o sistema|Es necesario reiniciar el sistema|Требуется перезагрузка системы|需要重启系统
+Restarting system|Reiniciando o sistema|Reiniciando el sistema|Перезагрузка системы|正在重启系统
+Restarting system…|Reiniciando o sistema…|Reiniciando el sistema…|Перезагрузка системы…|正在重启系统…
+Requesting a system reboot|Solicitando a reinicialização do sistema|Solicitando el reinicio del sistema|Запрос перезагрузки системы|正在请求重启系统
+The system is restarting to finish applying updates.|O sistema está reiniciando para concluir a aplicação das atualizações.|El sistema se está reiniciando para terminar de aplicar las actualizaciones.|Система перезагружается для завершения установки обновлений.|系统正在重启以完成更新
 Looking for a new system version or package updates.|Buscando uma nova versão do sistema ou atualizações de pacotes.|||
 Preparing a new system deployment. A restart applies it.|Preparando a nova versão do sistema. Reinicie para aplicá-la.|||
 Downloading and applying system package updates.|Baixando e instalando atualizações dos pacotes do sistema.|||

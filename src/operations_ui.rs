@@ -454,7 +454,12 @@ fn describe_progress(line: &str) -> Option<Progress> {
 fn system_progress(line: &str) -> Option<Progress> {
     let line = line.trim();
     let (stage, explanation) =
-        if line == "Checking for system updates" || line.starts_with("Scanning metadata:") {
+        if line == "Requesting a system reboot" || line.starts_with("Restarting system") {
+            (
+                "Restarting system",
+                "The system is restarting to finish applying updates.",
+            )
+        } else if line == "Checking for system updates" || line.starts_with("Scanning metadata:") {
             (
                 "Checking for system updates",
                 "Looking for a new system version or package updates.",
@@ -847,6 +852,9 @@ mod tests {
 
     #[test]
     fn system_progress_reports_stages_and_real_percentages() {
+        let reboot = system_progress("Requesting a system reboot").unwrap();
+        assert_eq!(reboot.stage, "Restarting system");
+
         let checking = describe_progress("Checking for system updates").unwrap();
         assert_eq!(checking.stage, "Checking for system updates");
         assert_eq!(checking.percent, None);
