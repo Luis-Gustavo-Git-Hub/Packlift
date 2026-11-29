@@ -816,7 +816,50 @@ pub fn remove_exports(app: &Value, applications: &Path, data: &Path) {
                     let _ = fs::remove_file(path);
                 }
             }
+            if let Some(path) = entry.get("linux_menu_icon").and_then(Value::as_str) {
+                remove_linux_menu_icon(Path::new(path), applications, id);
+            }
         }
+    }
+}
+
+pub(crate) fn linux_menu_icon_root(applications: &Path) -> PathBuf {
+    applications
+        .parent()
+        .unwrap_or(applications)
+        .join("icons/hicolor")
+}
+
+pub(crate) fn valid_menu_icon_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+pub(crate) fn remove_linux_menu_icon(path: &Path, applications: &Path, id: &str) {
+    let root = linux_menu_icon_root(applications);
+    let Some(extension @ ("svg" | "png" | "xpm")) =
+        path.extension().and_then(|value| value.to_str())
+    else {
+        return;
+    };
+    let size = if extension == "svg" {
+        "scalable"
+    } else {
+        "256x256"
+    };
+    let prefix = format!("{}.{id}-", crate::APP_ID);
+    let owned = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.strip_prefix(&prefix))
+        .is_some_and(|digest| {
+            digest.len() == 16 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+    if valid_menu_icon_id(id)
+        && path.parent() == Some(root.join(size).join("apps").as_path())
+        && owned
+        && managed_regular_file(path, &root)
+    {
+        let _ = fs::remove_file(path);
     }
 }
 

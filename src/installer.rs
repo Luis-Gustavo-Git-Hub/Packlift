@@ -11,9 +11,9 @@ use serde_json::{json, Value};
 use crate::{
     core::{architecture_group, detect, Package, PackliftError, Result},
     system::{
-        cancellation_requested, desktop_exec, export_desktop, export_desktop_with_wm_class,
-        host_access_available, operation, packlift_data_dir, remove_exports, sha256,
-        sha256_with_progress, Registry, Runner,
+        cancellation_requested, desktop_exec, export_desktop_with_wm_class, host_access_available,
+        operation, packlift_data_dir, remove_exports, sha256, sha256_with_progress, Registry,
+        Runner,
     },
     APP_ID,
 };
@@ -1646,9 +1646,6 @@ fi"#
             let path = self
                 .applications
                 .join(format!("{APP_ID}.{identifier}.0.desktop"));
-            if package.kind != "appimage" {
-                export_desktop(&path, &package.name, &argv, &icon, terminal, "Utility")?;
-            }
             self.runner.write("Creating the application menu shortcut");
             Some(path)
         };
@@ -1658,9 +1655,11 @@ fi"#
         if package.kind == "appimage" {
             app["managed_appimage"] = json!(true);
         }
-        if !sandbox_only && package.kind == "appimage" {
-            app["exports"][0]["window_id"] = json!(package.desktop_id);
-            app["exports"][0]["startup_wm_class"] = json!(package.startup_wm_class);
+        if !sandbox_only {
+            if package.kind == "appimage" {
+                app["exports"][0]["window_id"] = json!(package.desktop_id);
+                app["exports"][0]["startup_wm_class"] = json!(package.startup_wm_class);
+            }
             self.sync_app_menu_entry(&mut app)?;
         }
         self.registry.save(&app)?;
@@ -1985,6 +1984,7 @@ fi"#
 
     fn sync_app_menu_entry(&self, app: &mut Value) -> Result<()> {
         let windows = app["method"] == "wine";
+        let local = app["method"] == "local";
         let appimage = is_host_appimage(app);
         let Some(identifier) = app["id"].as_str().map(str::to_owned) else {
             return Ok(());
@@ -2044,6 +2044,8 @@ fi"#
             .as_str()
             .unwrap_or("application-x-executable")
             .to_owned();
+        let old_artwork = entry["linux_menu_icon"].as_str().map(PathBuf::from);
+        let mut artwork = None;
         let icon = if windows {
             if let Some(path) = entry["menu_icon_file"]
                 .as_str()
@@ -2055,6 +2057,20 @@ fi"#
                     self.export_menu_icon(&identifier, Some(Path::new(&source_icon)))?;
                 entry["menu_icon_file"] = json!(file);
                 icon
+            }
+        } else if local {
+            match self.export_linux_menu_icon(&identifier, Path::new(&source_icon)) {
+                Ok(Some((name, path))) => {
+                    artwork = Some(path);
+                    name
+                }
+                Ok(None) => source_icon,
+                Err(error) => {
+                    self.runner.write(&format!(
+                        "Could not export the menu icon for {name}: {error}"
+                    ));
+                    source_icon
+                }
             }
         } else {
             source_icon
@@ -2093,7 +2109,46 @@ fi"#
                 }
             }
         }
+        if local {
+            if let Some(old) = old_artwork.filter(|old| Some(old) != artwork.as_ref()) {
+                crate::system::remove_linux_menu_icon(&old, &self.applications, &identifier);
+            }
+            entry["linux_menu_icon"] = json!(artwork);
+        }
         Ok(())
+    }
+
+    fn export_linux_menu_icon(&self, id: &str, source: &Path) -> Result<Option<(String, PathBuf)>> {
+        let Some(extension @ ("svg" | "png" | "xpm")) =
+            source.extension().and_then(|value| value.to_str())
+        else {
+            return Ok(None);
+        };
+        if !crate::system::valid_menu_icon_id(id) || !source.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(source)?;
+        let digest = sha256_bytes(&bytes)?;
+        let name = format!("{APP_ID}.{id}-{}", &digest[..16]);
+        let root = crate::system::linux_menu_icon_root(&self.applications);
+        let size = if extension == "svg" {
+            "scalable"
+        } else {
+            "256x256"
+        };
+        let directory = root.join(size).join("apps");
+        let path = directory.join(format!("{name}.{extension}"));
+        if fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+            fs::create_dir_all(directory)?;
+            let temporary = path.with_extension("tmp");
+            fs::write(&temporary, bytes)?;
+            fs::rename(temporary, &path)?;
+            // GTK treats a cache older than the theme directory as stale.
+            if let Ok(theme) = fs::File::open(root) {
+                let _ = theme.set_modified(std::time::SystemTime::now());
+            }
+        }
+        Ok(Some((name, path)))
     }
 
     fn owns_menu_path(&self, desktop: &Path) -> bool {
@@ -5310,6 +5365,16 @@ fn copy_binary_payload(
 fn find_binary_icon(binary: &Path) -> Option<PathBuf> {
     let parent = binary.parent()?;
     let stem = binary.file_stem()?.to_str()?;
+    find_binary_icon_in(parent, stem).or_else(|| {
+        if parent.file_name()?.to_str()? == "bin" {
+            find_binary_icon_in(parent.parent()?, stem)
+        } else {
+            None
+        }
+    })
+}
+
+fn find_binary_icon_in(parent: &Path, stem: &str) -> Option<PathBuf> {
     let mut theme_roots = vec![
         parent.join("share/icons/hicolor"),
         parent.join("usr/share/icons/hicolor"),
@@ -6509,11 +6574,18 @@ mod tests {
         assert!(fs::read_to_string(icon).unwrap().contains("<svg"));
         let shortcut =
             fs::read_to_string(record["exports"][0]["desktop"].as_str().unwrap()).unwrap();
-        assert!(shortcut.contains(&format!("Icon={}", icon.display())));
+        let menu_icon = Path::new(record["exports"][0]["linux_menu_icon"].as_str().unwrap());
+        assert!(menu_icon.starts_with(root.join("icons/hicolor/scalable/apps")));
+        assert_eq!(fs::read(menu_icon).unwrap(), fs::read(icon).unwrap());
+        assert!(shortcut.contains(&format!(
+            "Icon={}\n",
+            menu_icon.file_stem().unwrap().to_str().unwrap()
+        )));
         assert!(applications.exists());
         assert_eq!(installer.registry.apps().unwrap().len(), 1);
         installer.uninstall(&record).unwrap();
         assert!(!directory.exists());
+        assert!(!menu_icon.exists());
         assert!(installer.registry.apps().unwrap().is_empty());
 
         fs::remove_dir_all(root).unwrap();
@@ -6535,7 +6607,8 @@ mod tests {
         let icons = root.join("share/icons/hicolor/64x64/apps");
         fs::create_dir_all(&desktop).unwrap();
         fs::create_dir_all(&icons).unwrap();
-        let binary = root.join("totk");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let binary = root.join("bin/totk");
         fs::write(&binary, b"ELF test binary").unwrap();
         fs::write(
             desktop.join("totk.desktop"),
@@ -6579,7 +6652,8 @@ mod tests {
 
     #[test]
     fn startup_replaces_old_generic_linux_menu_icons() {
-        use super::{export_desktop, fs, json, Installer};
+        use super::{fs, json, Installer};
+        use crate::system::export_desktop;
         use std::os::unix::fs::symlink;
         use std::path::Path;
         use std::sync::Arc;
@@ -6657,9 +6731,16 @@ mod tests {
             fs::read(Path::new(fallback)).unwrap(),
             crate::fallback_icons::icon_svg("totk")
         );
-        assert!(fs::read_to_string(&desktop)
-            .unwrap()
-            .contains(&format!("Icon={fallback}\n")));
+        let fallback_menu = Path::new(repaired["exports"][0]["linux_menu_icon"].as_str().unwrap());
+        let fallback_name = fallback_menu.file_stem().unwrap().to_str().unwrap();
+        assert_eq!(
+            super::desktop_icon_name(&desktop).as_deref(),
+            Some(fallback_name)
+        );
+        assert_eq!(
+            fs::read(fallback_menu).unwrap(),
+            fs::read(fallback).unwrap()
+        );
 
         fs::create_dir_all(source_icon.parent().unwrap()).unwrap();
         fs::write(&source_icon, "<svg/>").unwrap();
@@ -6667,9 +6748,12 @@ mod tests {
         let repaired = &installer.registry.apps().unwrap()[0];
         let icon = repaired["exports"][0]["icon"].as_str().unwrap();
         assert_eq!(fs::read(icon).unwrap(), b"<svg/>");
-        assert!(fs::read_to_string(&desktop)
-            .unwrap()
-            .contains(&format!("Icon={icon}\n")));
+        let artwork = Path::new(repaired["exports"][0]["linux_menu_icon"].as_str().unwrap());
+        assert_eq!(fs::read(artwork).unwrap(), b"<svg/>");
+        let name = artwork.file_stem().unwrap().to_str().unwrap();
+        assert_eq!(super::desktop_icon_name(&desktop).as_deref(), Some(name));
+        assert_ne!(name, fallback_name);
+        assert!(!fallback_menu.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }
