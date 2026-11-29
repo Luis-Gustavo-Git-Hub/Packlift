@@ -1234,7 +1234,17 @@ fi"#
             self.runner.write("Installing the system package");
             fs::create_dir_all(&directory)?;
             fs::write(&pending, &receipt)?;
-            elevated(&self.runner, &container, &command)?;
+            if container.is_empty() {
+                elevated(&self.runner, &container, &command)?;
+            } else {
+                elevated(&self.runner, &container, &toolbox_menu_directory_command())?;
+                elevated_with_environment(
+                    &self.runner,
+                    &container,
+                    &toolbox_package_environment(),
+                    &command,
+                )?;
+            }
         } else {
             self.runner
                 .write("Recovering application shortcuts after an interrupted installation");
@@ -4318,20 +4328,55 @@ fn package_capture_bytes(runner: &Runner, container: &str, args: &[String]) -> R
 }
 
 fn elevated(runner: &Runner, container: &str, args: &[String]) -> Result<()> {
-    let mut command = package_prefix(container);
-    if container.is_empty() {
-        if !runner.available("pkexec") {
-            return Err(PackliftError::Message(
-                "Install polkit and start a desktop authentication agent first.".into(),
-            ));
-        }
-        command.push("pkexec".into());
-    } else {
-        command.push("sudo".into());
+    elevated_with_environment(runner, container, &[], args)
+}
+
+fn elevated_with_environment(
+    runner: &Runner,
+    container: &str,
+    environment: &[&str],
+    args: &[String],
+) -> Result<()> {
+    let command = elevated_command(container, environment, args);
+    if container.is_empty() && !runner.available("pkexec") {
+        return Err(PackliftError::Message(
+            "Install polkit and start a desktop authentication agent first.".into(),
+        ));
     }
-    command.extend(args.iter().cloned());
     runner.run(&command, false, true, true)?;
     Ok(())
+}
+
+fn elevated_command(container: &str, environment: &[&str], args: &[String]) -> Vec<String> {
+    let mut command = package_prefix(container);
+    command.push(if container.is_empty() {
+        "pkexec".into()
+    } else {
+        "sudo".into()
+    });
+    if !environment.is_empty() {
+        command.push("env".into());
+        command.extend(environment.iter().map(|value| (*value).into()));
+    }
+    command.extend(args.iter().cloned());
+    command
+}
+
+fn toolbox_package_environment() -> [&'static str; 2] {
+    ["XDG_DATA_DIRS=/usr/share", "XDG_CONFIG_DIRS=/etc/xdg"]
+}
+
+fn toolbox_menu_directory_command() -> Vec<String> {
+    [
+        "mkdir",
+        "-p",
+        "/etc/xdg/menus/applications-merged",
+        "/usr/share/applications",
+        "/usr/share/desktop-directories",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 fn apt_refresh_command(toolbox_architecture: Option<&str>, include_i386: bool) -> Vec<String> {
@@ -5779,7 +5824,44 @@ fn find_dir_binary(dir: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{desktop_exec, ico_to_png, windows_desktop_command};
+    use super::{
+        desktop_exec, elevated_command, ico_to_png, toolbox_menu_directory_command,
+        toolbox_package_environment, windows_desktop_command,
+    };
+
+    #[test]
+    fn toolbox_package_scripts_get_writable_container_xdg_menu_paths() {
+        assert_eq!(
+            toolbox_menu_directory_command(),
+            [
+                "mkdir",
+                "-p",
+                "/etc/xdg/menus/applications-merged",
+                "/usr/share/applications",
+                "/usr/share/desktop-directories",
+            ]
+        );
+        assert_eq!(
+            elevated_command(
+                "flatapk-ubuntu",
+                &toolbox_package_environment(),
+                &["apt-get".into(), "install".into(), "sparrowwallet".into()],
+            ),
+            [
+                "toolbox",
+                "run",
+                "--container",
+                "flatapk-ubuntu",
+                "sudo",
+                "env",
+                "XDG_DATA_DIRS=/usr/share",
+                "XDG_CONFIG_DIRS=/etc/xdg",
+                "apt-get",
+                "install",
+                "sparrowwallet",
+            ]
+        );
+    }
 
     #[test]
     fn toolbox_apt_refresh_clears_old_caches_and_skips_optional_indexes() {
