@@ -542,21 +542,7 @@ impl Installer {
             }
         }
 
-        let candidates = [
-            parent.join(format!("{}.png", bin_stem)),
-            parent.join(format!("{}.svg", bin_stem)),
-            parent.join("icon.png"),
-            parent.join("icon.svg"),
-            parent.join("logo.png"),
-            parent.join("resources/app/icon.png"),
-            parent.join("resources/icon.png"),
-        ];
-        for candidate in candidates {
-            if candidate.is_file() {
-                package.icon = Some(candidate);
-                break;
-            }
-        }
+        package.icon = find_binary_icon(&package.path);
         Ok(())
     }
 
@@ -1649,17 +1635,10 @@ fi"#
             if fs::copy(icon_path, &target_icon).is_ok() {
                 target_icon.to_string_lossy().into_owned()
             } else {
-                icon_path.to_string_lossy().into_owned()
+                write_fallback_icon(directory, identifier)?
             }
-        } else if package.kind == "binary" {
-            package
-                .path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("application-x-executable")
-                .to_ascii_lowercase()
         } else {
-            "application-x-executable".into()
+            write_fallback_icon(directory, identifier)?
         };
         let export = if sandbox_only {
             self.runner
@@ -5195,6 +5174,152 @@ fn copy_binary_payload(
     Ok(target)
 }
 
+fn find_binary_icon(binary: &Path) -> Option<PathBuf> {
+    let parent = binary.parent()?;
+    let stem = binary.file_stem()?.to_str()?;
+    let mut candidates = Vec::new();
+    for base in [stem, "icon", "logo", "game-icon", "app-icon"] {
+        for extension in ["png", "svg", "xpm", "webp", "jpg", "jpeg", "ico"] {
+            candidates.push(parent.join(format!("{base}.{extension}")));
+        }
+    }
+    for directory in [
+        "resources",
+        "resources/app",
+        "share/icons",
+        "icons",
+        "usr/share/icons/hicolor/256x256/apps",
+        "usr/share/icons/hicolor/128x128/apps",
+        "usr/share/icons/hicolor/scalable/apps",
+    ] {
+        for extension in ["png", "svg", "xpm", "webp", "jpg", "jpeg", "ico"] {
+            candidates.push(parent.join(directory).join(format!("icon.{extension}")));
+        }
+    }
+
+    let mut desktop_files = vec![
+        parent.join(format!("{stem}.desktop")),
+        parent
+            .join("share/applications")
+            .join(format!("{stem}.desktop")),
+        parent
+            .join("usr/share/applications")
+            .join(format!("{stem}.desktop")),
+    ];
+    for directory in [
+        parent.to_path_buf(),
+        parent.join("share/applications"),
+        parent.join("usr/share/applications"),
+    ] {
+        if let Ok(entries) = fs::read_dir(directory) {
+            desktop_files.extend(
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "desktop")
+                            && desktop_mentions_binary(path, stem)
+                    })
+                    .take(64),
+            );
+        }
+    }
+    for desktop in desktop_files {
+        let Some(icon_name) = desktop_icon_name(&desktop) else {
+            continue;
+        };
+        let icon_path = Path::new(&icon_name);
+        if icon_path.is_absolute() {
+            if icon_path.canonicalize().ok().is_some_and(|path| {
+                parent
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|base| path.starts_with(base))
+            }) {
+                candidates.push(icon_path.to_path_buf());
+            }
+        } else {
+            candidates.push(parent.join(icon_path));
+            for directory in [
+                "icons",
+                "share/icons",
+                "usr/share/icons",
+                "resources",
+                "resources/app",
+            ] {
+                let icon_parent = parent.join(directory);
+                if icon_path.extension().is_some() {
+                    candidates.push(icon_parent.join(icon_path));
+                } else {
+                    for extension in ["png", "svg", "xpm", "webp", "jpg", "jpeg", "ico"] {
+                        candidates.push(icon_parent.join(format!("{icon_name}.{extension}")));
+                    }
+                }
+            }
+            for theme in [
+                "scalable", "512x512", "256x256", "128x128", "64x64", "48x48",
+            ] {
+                for icon_root in ["share/icons/hicolor", "usr/share/icons/hicolor"] {
+                    let icon_dir = parent.join(icon_root).join(theme).join("apps");
+                    if icon_path.extension().is_some() {
+                        candidates.push(icon_dir.join(icon_path.file_name()?));
+                    } else {
+                        for extension in ["png", "svg", "xpm", "webp", "jpg", "jpeg", "ico"] {
+                            candidates.push(icon_dir.join(format!("{icon_name}.{extension}")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn desktop_icon_name(path: &Path) -> Option<String> {
+    let contents = fs::read_to_string(path).ok()?;
+    let mut in_desktop_entry = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+        } else if in_desktop_entry {
+            if let Some((key, value)) = line.split_once('=') {
+                let value = value.trim();
+                if key.trim() == "Icon"
+                    && !value.is_empty()
+                    && !value.contains('\\')
+                    && !Path::new(value)
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    return Some(value.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn desktop_mentions_binary(path: &Path, stem: &str) -> bool {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return false;
+    };
+    let stem = stem.to_ascii_lowercase();
+    contents.lines().any(|line| {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            return false;
+        };
+        matches!(key, "Name" | "Exec") && value.to_ascii_lowercase().contains(&stem)
+    })
+}
+
+fn write_fallback_icon(directory: &Path, identity: &str) -> Result<String> {
+    let path = directory.join("fallback-icon.svg");
+    fs::write(&path, crate::fallback_icons::icon_svg(identity))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 fn find_dir_binary(dir: &Path) -> Option<PathBuf> {
     let dir_name = dir.file_name()?.to_str()?;
     let entries = fs::read_dir(dir).ok()?;
@@ -6064,6 +6189,7 @@ mod tests {
     #[test]
     fn local_binary_payload_registers_and_creates_desktop_shortcut() {
         use super::{fs, Installer, Package};
+        use std::path::Path;
         use std::sync::Arc;
 
         let root = std::env::temp_dir().join(format!(
@@ -6103,12 +6229,48 @@ mod tests {
             .unwrap();
 
         assert!(record["exports"][0]["desktop"].is_string());
+        let icon = Path::new(record["exports"][0]["icon"].as_str().unwrap());
+        assert!(icon.is_file());
+        assert!(fs::read_to_string(icon).unwrap().contains("<svg"));
+        let shortcut =
+            fs::read_to_string(record["exports"][0]["desktop"].as_str().unwrap()).unwrap();
+        assert!(shortcut.contains(&format!("Icon={}", icon.display())));
         assert!(applications.exists());
         assert_eq!(installer.registry.apps().unwrap().len(), 1);
         installer.uninstall(&record).unwrap();
         assert!(!directory.exists());
         assert!(installer.registry.apps().unwrap().is_empty());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_binary_finds_icon_declared_by_its_desktop_file() {
+        use super::{find_binary_icon, fs};
+
+        let root = std::env::temp_dir().join(format!(
+            "packlift-binary-icon-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let desktop = root.join("share/applications");
+        let icons = root.join("share/icons/hicolor/64x64/apps");
+        fs::create_dir_all(&desktop).unwrap();
+        fs::create_dir_all(&icons).unwrap();
+        let binary = root.join("totk");
+        fs::write(&binary, b"ELF test binary").unwrap();
+        fs::write(
+            desktop.join("totk.desktop"),
+            "[Desktop Entry]\nName=TotK\nIcon=totk-game\n",
+        )
+        .unwrap();
+        let icon = icons.join("totk-game.svg");
+        fs::write(&icon, "<svg/>").unwrap();
+
+        assert_eq!(find_binary_icon(&binary), Some(icon));
         fs::remove_dir_all(root).unwrap();
     }
 }
