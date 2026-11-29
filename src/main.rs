@@ -2462,9 +2462,10 @@ fn flatpak_icon_file(record: &Value) -> Option<std::path::PathBuf> {
         .or_else(|| record["exports"][0]["icon"].as_str())?;
     let mut icon_roots = Vec::new();
     let mut desktop_roots = Vec::new();
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| packlift::system::home_dir().join(".local/share"));
+    // Inside a Flatpak sandbox XDG_DATA_HOME points into this app's private
+    // data directory. Use Packlift's host-aware data home to find the icons
+    // exported by applications installed for the user.
+    let data_home = packlift::system::data_home();
     let user_flatpak = data_home.join("flatpak");
     icon_roots.push(user_flatpak.join("exports/share/icons/hicolor"));
     desktop_roots.push(user_flatpak.join("exports/share/applications"));
@@ -2541,17 +2542,45 @@ fn desktop_icon_name(path: &Path) -> Option<String> {
 }
 
 fn find_flatpak_icon(id: &str, roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
-    const SIZES: [&str; 10] = [
-        "scalable", "512x512", "256x256", "128x128", "96x96", "64x64", "48x48", "32x32", "24x24",
+    const SIZES: [&str; 11] = [
+        "scalable",
+        "1024x1024",
+        "512x512",
+        "256x256",
+        "128x128",
+        "96x96",
+        "64x64",
+        "48x48",
+        "32x32",
+        "24x24",
         "16x16",
     ];
+    let icon_name = Path::new(id).file_name()?.to_str()?;
+    let extension = Path::new(icon_name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .filter(|extension| {
+            ["svg", "png", "xpm"]
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
+        })
+        .map(|extension| {
+            (
+                icon_name.trim_end_matches(&format!(".{extension}")),
+                extension,
+            )
+        });
+    let (stem, extension) = extension.unwrap_or((icon_name, ""));
     for root in roots {
         for size in SIZES {
-            for extension in ["svg", "png", "xpm"] {
+            for extension in [extension, "svg", "png", "xpm"] {
+                if extension.is_empty() {
+                    continue;
+                }
                 let path = root
                     .join(size)
                     .join("apps")
-                    .join(format!("{id}.{extension}"));
+                    .join(format!("{stem}.{extension}"));
                 if path.is_file() {
                     return Some(path);
                 }
@@ -2573,6 +2602,13 @@ fn flatpak_icons_are_resolved_from_exported_theme_paths() {
     assert_eq!(
         find_flatpak_icon("org.example.Editor", std::slice::from_ref(&root)),
         Some(icon)
+    );
+    let explicit_extension = root.join("128x128/apps/editor-logo.svg");
+    fs::create_dir_all(explicit_extension.parent().unwrap()).unwrap();
+    fs::write(&explicit_extension, b"icon").unwrap();
+    assert_eq!(
+        find_flatpak_icon("editor-logo.svg", std::slice::from_ref(&root)),
+        Some(explicit_extension)
     );
     fs::remove_dir_all(root).unwrap();
 }
