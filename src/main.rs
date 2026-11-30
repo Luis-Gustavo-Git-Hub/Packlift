@@ -3515,11 +3515,8 @@ mod windows_shortcut_command_tests {
             Some("game-123")
         );
         assert_eq!(
-            windows_launch_id_from_args(&[
-                "packlift".into(),
-                "--launch-windows=game_123".into(),
-            ])
-            .as_deref(),
+            windows_launch_id_from_args(&["packlift".into(), "--launch-windows=game_123".into(),])
+                .as_deref(),
             Some("game_123")
         );
         assert!(windows_launch_id_from_args(&[

@@ -538,10 +538,7 @@ fn umu_command_in_flatpak_sandbox(argv: &[String]) -> Option<Vec<String>> {
 
     let command = argv.get(index..)?;
     let runner_index = command.iter().position(|part| {
-        Path::new(part)
-            .file_name()
-            .and_then(|name| name.to_str())
-            == Some("umu-run")
+        Path::new(part).file_name().and_then(|name| name.to_str()) == Some("umu-run")
     })?;
     let directory = directory?;
     let mut sandbox_command = vec!["/usr/bin/env".into(), "-C".into(), directory];
@@ -3269,9 +3266,9 @@ fi"#
             let mut launch_capabilities = capabilities.clone();
             if launch_in_sandbox {
                 launch_capabilities.tools = capabilities.sandbox_tools.clone();
-                launch_capabilities.tools.retain(|tool| {
-                    matches!(tool.as_str(), "gamescope" | "mangohud" | "taskset")
-                });
+                launch_capabilities
+                    .tools
+                    .retain(|tool| matches!(tool.as_str(), "gamescope" | "mangohud" | "taskset"));
                 launch_capabilities.allowed_cpus = capabilities.sandbox_allowed_cpus.clone();
                 // switcherooctl is a host service and cannot be used from this sandbox.
                 launch_capabilities.gpus.clear();
@@ -6611,11 +6608,12 @@ mod tests {
     use super::{
         desktop_exec, elevated_command, first_cpus, ico_to_png, parse_switcheroo_gpus,
         parse_taskset_cpus, resolve_windows_options, store_windows_options,
-        toolbox_menu_directory_command, toolbox_package_environment, umu_command_in_flatpak_sandbox,
-        validate_windows_options, windows_desktop_command, windows_flatpak_shortcut_command,
-        windows_options_for_record, windows_options_need_flatpak_tools, windows_runner_environment,
-        wrap_windows_argv, wrap_windows_system_command, DllOverride, WindowsCapabilities,
-        WindowsOptions, WindowsSystemOptions, APP_ID,
+        toolbox_menu_directory_command, toolbox_package_environment,
+        umu_command_in_flatpak_sandbox, validate_windows_options, windows_desktop_command,
+        windows_flatpak_shortcut_command, windows_options_for_record,
+        windows_options_need_flatpak_tools, windows_runner_environment, wrap_windows_argv,
+        wrap_windows_system_command, DllOverride, WindowsCapabilities, WindowsOptions,
+        WindowsSystemOptions, APP_ID,
     };
     use serde_json::{json, Value};
     use std::path::Path;
@@ -6977,10 +6975,7 @@ mod tests {
             ..WindowsCapabilities::default()
         };
 
-        assert!(windows_options_need_flatpak_tools(
-            &options,
-            &capabilities
-        ));
+        assert!(windows_options_need_flatpak_tools(&options, &capabilities));
         let host_options = WindowsSystemOptions::default();
         assert!(!windows_options_need_flatpak_tools(
             &host_options,
