@@ -228,7 +228,7 @@ fn main() -> glib::ExitCode {
             .collect::<Vec<_>>();
         if let Some(id) = windows_launch_id_from_args(&arguments) {
             if let Err(error) = launch_windows_shortcut(&id) {
-                command_line.printerr(&format!("{error}\n"), &[]);
+                command_line.printerr_literal(&format!("{error}\n"));
                 return 1;
             }
             return 0;
