@@ -1228,16 +1228,10 @@ fn library_detail(
         content.append(&library_detail_row(label, value));
     }
 
-    content.append(&home_label(tr("Permissions"), "title-3"));
-    if method == "flatpak" {
-        content.append(&flatpak_ui::editor(window, &record));
-    } else {
-        let permissions = home_label(
-            tr("Packlift does not manage permissions for this installation type."),
-            "dim-label",
-        );
-        permissions.add_css_class("packlift-library-detail-row");
-        content.append(&permissions);
+    for section in library_permissions_widgets(method, || {
+        flatpak_ui::editor(window, &record).upcast()
+    }) {
+        content.append(&section);
     }
 
     content.append(&home_label(tr("Settings"), "title-3"));
@@ -1311,6 +1305,28 @@ fn library_detail(
     }
     content.append(&settings);
     content
+}
+
+fn library_permissions_widgets(
+    method: &str,
+    flatpak_editor: impl FnOnce() -> gtk::Widget,
+) -> Vec<gtk::Widget> {
+    if method == "wine" {
+        return Vec::new();
+    }
+
+    let mut widgets = vec![home_label(tr("Permissions"), "title-3").upcast()];
+    if method == "flatpak" {
+        widgets.push(flatpak_editor());
+    } else {
+        let permissions = home_label(
+            tr("Packlift does not manage permissions for this installation type."),
+            "dim-label",
+        );
+        permissions.add_css_class("packlift-library-detail-row");
+        widgets.push(permissions.upcast());
+    }
+    widgets
 }
 
 fn menu_shortcut_repair(
@@ -3252,6 +3268,15 @@ fn with_gtk_test(test: impl FnOnce() + Send + std::panic::UnwindSafe + 'static) 
         return;
     }
     gtk::test_synced(test);
+}
+
+#[cfg(test)]
+#[test]
+fn windows_app_details_omit_the_empty_permissions_section() {
+    let widgets = library_permissions_widgets("wine", || {
+        panic!("Windows app details must not build a Flatpak permissions editor")
+    });
+    assert!(widgets.is_empty());
 }
 
 #[cfg(test)]
