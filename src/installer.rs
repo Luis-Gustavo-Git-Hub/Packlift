@@ -3198,15 +3198,14 @@ fi"#
                     .and_then(|output| parse_taskset_cpus(&output))
             })
             .flatten();
-        let gpus = tools
-            .contains("switcherooctl")
-            .then(|| {
-                self.runner
-                    .capture(&["switcherooctl".into(), "list".into()], false)
-                    .map(|output| parse_switcheroo_gpus(&output))
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
+        let gpus = if tools.contains("switcherooctl") {
+            self.runner
+                .capture(&["switcherooctl".into(), "list".into()], false)
+                .map(|output| parse_switcheroo_gpus(&output))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         WindowsCapabilities {
             tools,
             allowed_cpus,
