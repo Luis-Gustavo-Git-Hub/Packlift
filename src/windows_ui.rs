@@ -323,18 +323,12 @@ pub(super) fn launch_settings(
         .child(&editor_host)
         .build();
 
-    let note = home_label(
-        tr("Configure options directly on this screen."),
-        "dim-label",
-    );
-    note.set_wrap(true);
-    note.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    panel.append(&note);
     panel.append(&revealer);
 
     let host = editor_host.downgrade();
     let reveal = revealer.downgrade();
     let configure_button = configure.downgrade();
+    let configure_row = row.downgrade();
     let on_cancel: Rc<dyn Fn()> = Rc::new(move || {
         if let Some(host) = host.upgrade() {
             while let Some(child) = host.first_child() {
@@ -347,22 +341,28 @@ pub(super) fn launch_settings(
         if let Some(button) = configure_button.upgrade() {
             button.set_visible(true);
         }
+        if let Some(row) = configure_row.upgrade() {
+            row.set_visible(true);
+        }
     });
 
     let owner = window.downgrade();
     let host_for_open = editor_host.downgrade();
     let reveal_for_open = revealer.downgrade();
     let button_for_open = configure.downgrade();
+    let row_for_open = row.downgrade();
     configure.connect_clicked(move |_| {
-        let (Some(window), Some(host), Some(revealer), Some(button)) = (
+        let (Some(window), Some(host), Some(revealer), Some(button), Some(row)) = (
             owner.upgrade(),
             host_for_open.upgrade(),
             reveal_for_open.upgrade(),
             button_for_open.upgrade(),
+            row_for_open.upgrade(),
         ) else {
             return;
         };
         button.set_visible(false);
+        row.set_visible(false);
         host.append(&windows_options_editor(
             &window,
             &current.borrow().clone(),
@@ -371,6 +371,8 @@ pub(super) fn launch_settings(
         ));
         revealer.set_reveal_child(true);
     });
+    // Keep per-game options visible as soon as the details page opens.
+    configure.emit_clicked();
     panel
 }
 
@@ -1632,8 +1634,11 @@ fn add_switch(
         .valign(gtk::Align::Center)
         .build();
     switch.update_property(&[gtk::accessible::Property::Label(tr(title))]);
-    let inherit = text_button(tr("Inherit"));
-    inherit.set_valign(gtk::Align::Center);
+    let inherit = gtk::Button::builder()
+        .icon_name("edit-undo-symbolic")
+        .valign(gtk::Align::Center)
+        .build();
+    inherit.update_property(&[gtk::accessible::Property::Label(tr("Inherit"))]);
     inherit.set_visible(initial.is_some());
     inherit.set_tooltip_text(Some(tr("Use the inherited default for this option.")));
     row.add_suffix(&switch);
@@ -1827,6 +1832,23 @@ fn find_button(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
 }
 
 #[cfg(test)]
+fn find_button_with_tooltip(root: &gtk::Widget, tooltip: &str) -> Option<gtk::Button> {
+    if let Ok(button) = root.clone().downcast::<gtk::Button>() {
+        if button.tooltip_text().as_deref() == Some(tooltip) {
+            return Some(button);
+        }
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Some(button) = find_button_with_tooltip(&widget, tooltip) {
+            return Some(button);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+#[cfg(test)]
 fn find_stack(root: &gtk::Widget) -> Option<gtk::Stack> {
     if let Ok(stack) = root.clone().downcast::<gtk::Stack>() {
         return Some(stack);
@@ -1895,7 +1917,7 @@ fn runtime_names_wrap_instead_of_losing_the_version_suffix() {
 
 #[cfg(test)]
 #[test]
-fn windows_options_open_inside_the_existing_details_screen() {
+fn windows_options_are_expanded_inside_the_existing_details_screen() {
     crate::with_gtk_test(|| {
         let app = adw::Application::builder()
             .application_id("io.github.luis_gustavo_git_hub.Packlift.InlineWindowsOptionsTest")
@@ -1914,8 +1936,7 @@ fn windows_options_open_inside_the_existing_details_screen() {
         let details = window.child().expect("details content");
 
         let configure = find_button(&details, tr("Configure…")).expect("configure button");
-        configure.emit_clicked();
-
+        assert!(!configure.is_visible());
         assert_eq!(window.child().as_ref(), Some(&details));
         let stack = find_stack(&details).expect("inline options tabs");
         assert!(stack.child_by_name("runner-options").is_some());
@@ -1967,6 +1988,13 @@ fn windows_defaults_settings_panel_is_available_and_inherited_switches_use_globa
         );
         assert!(!switch.is_active());
         assert_eq!(row.subtitle().as_deref(), Some("Inherited · Off"));
+        let inherit = find_button_with_tooltip(
+            &row.clone().upcast(),
+            tr("Use the inherited default for this option."),
+        )
+        .expect("inherit control");
+        assert_eq!(inherit.icon_name().as_deref(), Some("edit-undo-symbolic"));
+        assert!(inherit.label().is_none());
 
         switch.set_active(true);
         assert_eq!(value.get(), Some(true));
