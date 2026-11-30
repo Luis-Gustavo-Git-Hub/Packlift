@@ -21,6 +21,35 @@ struct SearchGroup {
     rows: Vec<(gtk::Widget, String, bool)>,
 }
 
+struct SwitchSettings<'a> {
+    groups: &'a Rc<RefCell<Vec<SearchGroup>>>,
+    group_index: usize,
+    inherited_default: bool,
+    advanced: bool,
+    status: &'a gtk::Label,
+    dirty: &'a Rc<Cell<bool>>,
+}
+
+impl<'a> SwitchSettings<'a> {
+    fn new(
+        groups: &'a Rc<RefCell<Vec<SearchGroup>>>,
+        group_index: usize,
+        inherited_default: bool,
+        advanced: bool,
+        status: &'a gtk::Label,
+        dirty: &'a Rc<Cell<bool>>,
+    ) -> Self {
+        Self {
+            groups,
+            group_index,
+            inherited_default,
+            advanced,
+            status,
+            dirty,
+        }
+    }
+}
+
 pub(super) fn launch_settings(
     window: &adw::ApplicationWindow,
     record: &Value,
@@ -167,7 +196,7 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
             .vscrollbar_policy(gtk::PolicyType::Automatic)
             .child(&page)
             .build();
-        stack.add_titled(&scroll, Some(name), &label);
+        stack.add_titled(&scroll, Some(name), label);
         page_boxes.insert(name, page);
     }
     let game_info = page_boxes.remove("game-info").expect("Game info page");
@@ -349,47 +378,27 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
     let default_runner = initial.runner.clone();
     let (dxvk, _, _) = add_switch(
         &compatibility_group.0,
-        &groups,
-        compatibility_group.1,
         "Enable DXVK",
         default_runner.dxvk,
-        true,
-        false,
-        &status,
-        &dirty,
+        SwitchSettings::new(&groups, compatibility_group.1, true, false, &status, &dirty),
     );
     let (vkd3d, _, _) = add_switch(
         &compatibility_group.0,
-        &groups,
-        compatibility_group.1,
         "Enable VKD3D-Proton",
         default_runner.vkd3d,
-        true,
-        false,
-        &status,
-        &dirty,
+        SwitchSettings::new(&groups, compatibility_group.1, true, false, &status, &dirty),
     );
     let (esync, _, _) = add_switch(
         &compatibility_group.0,
-        &groups,
-        compatibility_group.1,
         "Enable Esync",
         default_runner.esync,
-        true,
-        false,
-        &status,
-        &dirty,
+        SwitchSettings::new(&groups, compatibility_group.1, true, false, &status, &dirty),
     );
     let (fsync, _, _) = add_switch(
         &compatibility_group.0,
-        &groups,
-        compatibility_group.1,
         "Enable Fsync",
         default_runner.fsync,
-        true,
-        false,
-        &status,
-        &dirty,
+        SwitchSettings::new(&groups, compatibility_group.1, true, false, &status, &dirty),
     );
     let proton_help = home_label(
         tr("These controls apply to Proton. They remain saved when Wine is selected."),
@@ -407,36 +416,21 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
     );
     let (fsr, _, _) = add_switch(
         &runner_advanced_group,
-        &groups,
-        runner_advanced_index,
         "Enable fullscreen FSR",
         default_runner.fsr,
-        false,
-        true,
-        &status,
-        &dirty,
+        SwitchSettings::new(&groups, runner_advanced_index, false, true, &status, &dirty),
     );
     let (battleye, _, _) = add_switch(
         &runner_advanced_group,
-        &groups,
-        runner_advanced_index,
         "Enable BattlEye runtime support",
         default_runner.battleye_runtime,
-        false,
-        true,
-        &status,
-        &dirty,
+        SwitchSettings::new(&groups, runner_advanced_index, false, true, &status, &dirty),
     );
     let (easy_eac, _, _) = add_switch(
         &runner_advanced_group,
-        &groups,
-        runner_advanced_index,
         "Enable Easy Anti-Cheat runtime support",
         default_runner.easy_anti_cheat_runtime,
-        false,
-        true,
-        &status,
-        &dirty,
+        SwitchSettings::new(&groups, runner_advanced_index, false, true, &status, &dirty),
     );
     let debug = adw::ComboRow::builder()
         .title(tr("Output debugging info"))
@@ -539,25 +533,15 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
     });
     let (mango, _, _) = add_switch(
         &system_group,
-        &groups,
-        system_index,
         "FPS counter (MangoHud)",
         initial.system.mango_hud,
-        false,
-        false,
-        &status,
-        &dirty,
+        SwitchSettings::new(&groups, system_index, false, false, &status, &dirty),
     );
     let (game_mode, _, _) = add_switch(
         &system_group,
-        &groups,
-        system_index,
         "Enable GameMode",
         initial.system.game_mode,
-        false,
-        false,
-        &status,
-        &dirty,
+        SwitchSettings::new(&groups, system_index, false, false, &status, &dirty),
     );
 
     let (scope_toggle_group, scope_toggle_index) = add_group(
@@ -569,14 +553,9 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
     );
     let (gamescope, _, gamescope_switch) = add_switch(
         &scope_toggle_group,
-        &groups,
-        scope_toggle_index,
         "Enable Gamescope",
         initial.system.gamescope,
-        false,
-        false,
-        &status,
-        &dirty,
+        SwitchSettings::new(&groups, scope_toggle_index, false, false, &status, &dirty),
     );
     let (scope_group, scope_index) = add_group(
         &system_options,
@@ -587,14 +566,9 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
     );
     let (hdr, _, _) = add_switch(
         &scope_group,
-        &groups,
-        scope_index,
         "Enable HDR (experimental)",
         initial.system.hdr,
-        false,
-        true,
-        &status,
-        &dirty,
+        SwitchSettings::new(&groups, scope_index, false, true, &status, &dirty),
     );
     let resolution = adw::EntryRow::builder()
         .title(tr("Game resolution"))
@@ -1130,10 +1104,10 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
             game_id: game_id.text().to_string(),
             isolated_prefix: isolated.is_active(),
             environment,
-            disable_dxvk: advanced.runner.dxvk.unwrap_or(true) == false,
-            disable_vkd3d: advanced.runner.vkd3d.unwrap_or(true) == false,
-            disable_esync: advanced.runner.esync.unwrap_or(true) == false,
-            disable_fsync: advanced.runner.fsync.unwrap_or(true) == false,
+            disable_dxvk: !advanced.runner.dxvk.unwrap_or(true),
+            disable_vkd3d: !advanced.runner.vkd3d.unwrap_or(true),
+            disable_esync: !advanced.runner.esync.unwrap_or(true),
+            disable_fsync: !advanced.runner.fsync.unwrap_or(true),
             advanced,
         };
         button.set_sensitive(false);
@@ -1273,15 +1247,18 @@ fn track(
 
 fn add_switch(
     group: &adw::PreferencesGroup,
-    groups: &Rc<RefCell<Vec<SearchGroup>>>,
-    group_index: usize,
     title: &'static str,
     initial: Option<bool>,
-    default: bool,
-    advanced: bool,
-    status: &gtk::Label,
-    dirty: &Rc<Cell<bool>>,
+    settings: SwitchSettings<'_>,
 ) -> (Rc<Cell<Option<bool>>>, adw::ActionRow, gtk::Switch) {
+    let SwitchSettings {
+        groups,
+        group_index,
+        inherited_default: default,
+        advanced,
+        status,
+        dirty,
+    } = settings;
     let row = adw::ActionRow::builder()
         .title(tr(title))
         .subtitle(if initial.is_some() {
@@ -1379,8 +1356,7 @@ fn filter_options(
             let visible = if query.is_empty() {
                 !advanced || advanced_enabled
             } else {
-                (group_matches || row_matches)
-                    && (!advanced || advanced_enabled || row_matches || group_matches)
+                group_matches || row_matches
             };
             widget.set_visible(visible);
             if visible {
@@ -1421,19 +1397,19 @@ fn mark_inputs_dirty(
     let status_weak = status.downgrade();
     for entry in entries {
         let callback = mark(dirty, &status_weak);
-        if let Some(entry) = entry.clone().downcast::<adw::EntryRow>().ok() {
+        if let Ok(entry) = entry.clone().downcast::<adw::EntryRow>() {
             entry.connect_changed(move |_| callback());
         }
     }
     for combo in combos {
         let callback = mark(dirty, &status_weak);
-        if let Some(combo) = combo.clone().downcast::<adw::ComboRow>().ok() {
+        if let Ok(combo) = combo.clone().downcast::<adw::ComboRow>() {
             combo.connect_selected_notify(move |_| callback());
         }
     }
     for switch in switches {
         let callback = mark(dirty, &status_weak);
-        if let Some(switch) = switch.clone().downcast::<adw::SwitchRow>().ok() {
+        if let Ok(switch) = switch.clone().downcast::<adw::SwitchRow>() {
             switch.connect_active_notify(move |_| callback());
         }
     }
