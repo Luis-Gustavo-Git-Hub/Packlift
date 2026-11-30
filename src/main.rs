@@ -3027,6 +3027,7 @@ fn settings_dialog(window: &adw::ApplicationWindow) {
         &content,
         &installer().map(|m| m.preferences().1).unwrap_or_default(),
     );
+    content.append(&windows_ui::default_windows_options_settings(window));
 
     let associations = text_button(tr("Set as default for supported files"));
     associations.set_sensitive(host_access_available());

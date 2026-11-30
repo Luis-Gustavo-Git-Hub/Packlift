@@ -115,9 +115,9 @@ pub fn windows_options_for_record(record: &Value) -> WindowsOptions {
     }
 }
 
-fn store_windows_options(record: &mut Value, options: &WindowsOptions) {
+fn merge_windows_options(existing: &Value, options: &WindowsOptions) -> Value {
     let serialized = serde_json::to_value(options).unwrap_or_else(|_| json!({}));
-    let existing = record["windows_options"]
+    let existing = existing
         .as_object()
         .cloned()
         .unwrap_or_default();
@@ -135,7 +135,12 @@ fn store_windows_options(record: &mut Value, options: &WindowsOptions) {
             merged.insert(group_name.clone(), Value::Object(group));
         }
     }
-    record["windows_options"] = Value::Object(merged);
+    Value::Object(merged)
+}
+
+fn store_windows_options(record: &mut Value, options: &WindowsOptions) {
+    let merged = merge_windows_options(&record["windows_options"], options);
+    record["windows_options"] = merged;
     record["windows_options_version"] = json!(1);
 }
 
@@ -206,6 +211,22 @@ fn resolve_windows_options(app: &WindowsOptions, global: &WindowsOptions) -> Win
             ),
         },
     }
+}
+
+fn read_preferences(data: &Path) -> Value {
+    fs::read_to_string(data.join("preferences.json"))
+        .ok()
+        .and_then(|contents| serde_json::from_str::<Value>(&contents).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn write_preferences(data: &Path, preferences: &Value) -> Result<()> {
+    let temporary = data.join("preferences.tmp");
+    fs::write(&temporary, serde_json::to_vec(preferences)?)?;
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+    fs::rename(temporary, data.join("preferences.json"))?;
+    Ok(())
 }
 
 fn validate_windows_options(options: &WindowsOptions) -> Result<()> {
@@ -557,18 +578,12 @@ impl Installer {
     }
 
     pub fn preferences(&self) -> (String, String) {
-        let path = self.data.join("preferences.json");
         let default_runtime = if cfg!(target_arch = "x86_64") {
             "proton"
         } else {
             "wine"
         };
-        let Ok(value) = fs::read_to_string(path) else {
-            return (default_runtime.into(), String::new());
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&value) else {
-            return (default_runtime.into(), String::new());
-        };
+        let value = read_preferences(&self.data);
         (
             value["runtime"]
                 .as_str()
@@ -580,6 +595,34 @@ impl Installer {
                 .unwrap_or_default()
                 .into(),
         )
+    }
+
+    pub fn windows_global_options(&self) -> WindowsOptions {
+        let preferences = read_preferences(&self.data);
+        serde_json::from_value(preferences["windows_options"].clone()).unwrap_or_default()
+    }
+
+    pub fn save_windows_global_options(&self, options: &WindowsOptions) -> Result<()> {
+        validate_windows_options(options)?;
+        let _operation = operation(&self.data)?;
+        let mut preferences = read_preferences(&self.data);
+        let merged = merge_windows_options(&preferences["windows_options"], options);
+        preferences["windows_options"] = merged;
+        write_preferences(&self.data, &preferences)?;
+
+        for app in self.registry.apps()?.into_iter().filter(|app| app["method"] == "wine") {
+            let mut updated = app.clone();
+            if let Err(error) = self
+                .sync_app_menu_entry(&mut updated)
+                .and_then(|()| self.registry.save(&updated))
+            {
+                self.runner.write(&format!(
+                    "Could not refresh the Windows shortcut for {} after saving global options: {error}",
+                    app["name"].as_str().unwrap_or("program")
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn save_preferences(&self, runtime: &str, appimage_directory: &str) -> Result<()> {
@@ -595,18 +638,11 @@ impl Installer {
                 "Choose an existing AppImage folder or leave it blank.".into(),
             ));
         }
-        let temporary = self.data.join("preferences.tmp");
-        fs::write(
-            &temporary,
-            serde_json::to_vec(&json!({
-                "runtime": runtime,
-                "proton_path": "",
-                "appimage_directory": appimage_directory,
-            }))?,
-        )?;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        fs::rename(temporary, self.data.join("preferences.json"))?;
-        Ok(())
+        let mut preferences = read_preferences(&self.data);
+        preferences["runtime"] = json!(runtime);
+        preferences["proton_path"] = json!("");
+        preferences["appimage_directory"] = json!(appimage_directory);
+        write_preferences(&self.data, &preferences)
     }
 
     pub fn probe(&self, path: &Path) -> Result<(Package, crate::core::Plan)> {
@@ -2508,9 +2544,10 @@ fi"#
             if proton && apply_default_proton(&mut argv) {
                 entry["argv"] = json!(argv);
             }
+            let global_options = self.windows_global_options();
             let effective = resolve_windows_options(
                 windows_options.as_ref().expect("Windows app options"),
-                &WindowsOptions::default(),
+                &global_options,
             );
             let (wrapped, unavailable) =
                 wrap_windows_argv(&argv, &effective.system, &self.windows_capabilities());
@@ -3000,8 +3037,8 @@ fi"#
         arguments.extend(extra_arguments);
         let environment = parse_windows_environment(&options.environment)?;
         let game_id = normalize_game_id(&options.game_id)?;
-        let effective_options =
-            resolve_windows_options(&options.advanced, &WindowsOptions::default());
+        let global_options = self.windows_global_options();
+        let effective_options = resolve_windows_options(&options.advanced, &global_options);
         let disable_dxvk = effective_options.runner.dxvk == Some(false);
         let disable_vkd3d = effective_options.runner.vkd3d == Some(false);
         let disable_esync = effective_options.runner.esync == Some(false);
@@ -3147,7 +3184,8 @@ fi"#
                 apply_default_proton(&mut command);
             }
             let options = windows_options_for_record(app);
-            let effective = resolve_windows_options(&options, &WindowsOptions::default());
+            let global_options = self.windows_global_options();
+            let effective = resolve_windows_options(&options, &global_options);
             let capabilities = self.windows_capabilities();
             let (wrapped, unavailable) =
                 wrap_windows_argv(&command, &effective.system, &capabilities);
@@ -6527,6 +6565,64 @@ mod tests {
         assert_eq!(effective.system.mango_hud, Some(true));
         assert_eq!(effective.system.gpu.as_deref(), Some("auto"));
         assert_eq!(effective.system.game_mode, Some(false));
+    }
+
+    #[test]
+    fn windows_global_options_survive_preferences_updates_and_keep_app_overrides() {
+        use super::{Installer, WindowsOptions};
+        use std::{fs, sync::Arc};
+
+        let temp = std::env::temp_dir().join(format!(
+            "packlift-windows-global-options-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        let installer = Installer::new(
+            Arc::new(|_| {}),
+            Some(temp.join("data")),
+            Some(temp.join("applications")),
+        )
+        .unwrap();
+        fs::write(
+            installer.data.join("preferences.json"),
+            r#"{"runtime":"proton","appimage_directory":"","future_preference":"keep","windows_options":{"future_group":{"future_setting":17}}}"#,
+        )
+        .unwrap();
+
+        let mut global = WindowsOptions::default();
+        global.system.mango_hud = Some(true);
+        global.system.game_mode = Some(true);
+        installer.save_windows_global_options(&global).unwrap();
+        assert_eq!(installer.windows_global_options(), global);
+
+        let mut app = WindowsOptions::default();
+        app.system.mango_hud = Some(false);
+        let effective = resolve_windows_options(&app, &installer.windows_global_options());
+        assert_eq!(effective.system.mango_hud, Some(false));
+        assert_eq!(effective.system.game_mode, Some(true));
+
+        installer.save_preferences("wine", "").unwrap();
+        assert_eq!(installer.preferences().0, "wine");
+        assert_eq!(installer.windows_global_options(), global);
+        let saved: Value = serde_json::from_slice(
+            &fs::read(installer.data.join("preferences.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["future_preference"], "keep");
+        assert_eq!(
+            saved["windows_options"]["future_group"]["future_setting"],
+            17
+        );
+
+        installer
+            .save_windows_global_options(&WindowsOptions::default())
+            .unwrap();
+        assert_eq!(
+            installer.windows_global_options(),
+            WindowsOptions::default()
+        );
+
+        fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

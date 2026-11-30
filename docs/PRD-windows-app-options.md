@@ -1,6 +1,6 @@
 # PRD: Opções avançadas para apps e jogos Windows
 
-**Status:** implementação v1 em validação; editor de preferências globais fica para uma fase posterior
+**Status:** implementação v1 com preferências globais editáveis
 
 **Data:** 29/11/2026
 
@@ -14,7 +14,7 @@ O Packlift usa Wine e UMU/GE-Proton, não o runtime do Lutris. Os nomes e compor
 
 ### Acompanhamento da implementação
 
-A v1 implementa as quatro abas, busca, controles avançados, edição por app, migração dos flags antigos, validação e integração segura dos wrappers opcionais. Preferências `null` herdam os padrões atuais do Packlift. A tela para editar preferências globais foi adiada conforme permitido por WINOPT-17; esta v1 não apresenta um editor global. A conclusão depende de todos os jobs de CI passarem.
+A v1 implementa as quatro abas, busca, controles avançados, edição por app, migração dos flags antigos, validação, integração segura dos wrappers opcionais e preferências globais para MangoHud e GameMode. Preferências `null` herdam os valores globais; apps personalizados mantêm seus próprios valores. As demais opções continuam usando os padrões internos do Packlift. As mudanças nas preferências globais atualizam os atalhos Windows registrados. A conclusão depende de todos os jobs de CI passarem.
 
 ## Problema
 
@@ -106,7 +106,7 @@ As imagens mostram as abas **Runner options** e **System options**. A barra tamb
 
 ### Preferências globais
 
-- **WINOPT-17** Preferências globais devem existir apenas para opções que tenham um padrão coerente em vários jogos. A primeira entrega pode implementar herança por app com os padrões internos atuais e deixar uma tela global completa para uma fase posterior.
+- **WINOPT-17** Preferências globais devem existir apenas para opções que tenham um padrão coerente em vários jogos. A v1 oferece defaults globais editáveis para MangoHud e GameMode; as outras opções continuam com os padrões internos do Packlift até que um padrão compartilhado seja definido.
 - **WINOPT-18** Quando houver preferência global, a tela do app deve diferenciar **Herdado** de **Personalizado** e permitir restaurar o valor global por controle e por aba.
 - **WINOPT-19** Não aplicar retroativamente uma nova preferência global a um campo que já esteja salvo como personalizado.
 
@@ -194,7 +194,7 @@ Manter os campos atuais do registro do app e adicionar um objeto versionado para
 
 ### Fase 4 — Preferências globais, acessibilidade e lançamento
 
-1. Adicionar preferências globais para opções cujo padrão faça sentido e controles para voltar a herdar.
+1. Adicionar preferências globais para MangoHud e GameMode, além de controles por app para voltar a herdar o valor global.
 2. Revisar busca, navegação por teclado, nomes acessíveis, escala de texto e estados de dependência.
 3. Registrar no log o perfil efetivo e as opções que foram ignoradas por indisponibilidade, sem incluir segredos de variáveis de ambiente.
 4. Validar migração de dados, execução com Wine/GE-Proton, Flatpak/host, hardware híbrido e recursos externos presentes/ausentes.

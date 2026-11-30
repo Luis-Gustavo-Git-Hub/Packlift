@@ -588,3 +588,15 @@ Release source formats|Formatos de fonte de releases|||
 Use an HTTPS .zsync link, an HTTPS or FTP .AppImage link, or a supported release source.|Use um link HTTPS .zsync, um link HTTPS ou FTP de .AppImage, ou uma fonte de releases compatível.|||
 The download is not an AppImage for the same architecture.|O download não é um AppImage para a mesma arquitetura.|||
 The AppImage source changed during download. Check for updates again.|A fonte do AppImage mudou durante o download. Verifique as atualizações novamente.|||
+Default Windows options|Opções padrão do Windows|||
+Defaults apply to Windows apps unless an app has its own setting.|Os padrões valem para apps do Windows, exceto quando um app tem uma configuração própria.|||
+Windows system defaults|Padrões do sistema para Windows|||
+Choose which system options inherited Windows apps use.|Escolha quais opções do sistema os apps Windows que herdam configurações vão usar.|||
+Configure…|Configurar…|||
+System options|Opções do sistema|||
+Apps with a custom value keep it. Set MangoHud or GameMode here to apply that default to inherited Windows apps.|Apps com um valor personalizado mantêm esse valor. Defina o MangoHud ou o GameMode aqui para aplicar o padrão aos apps Windows que herdarem a configuração.|||
+Built-in defaults selected. Save to apply them.|Padrões internos selecionados. Salve para aplicá-los.|||
+Saving Windows defaults…|Salvando padrões do Windows…|||
+Inherit ({value})|Herdar ({value})|||
+Settings are ready.|As configurações estão prontas.|||
+Unsaved changes|Alterações não salvas|||

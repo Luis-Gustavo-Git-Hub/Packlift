@@ -8,7 +8,9 @@ use std::{
 use adw::prelude::*;
 use packlift::{
     core::PackliftError,
-    installer::{windows_options_for_record, DllOverride, WindowsLaunchOptions},
+    installer::{
+        windows_options_for_record, DllOverride, WindowsLaunchOptions, WindowsOptions,
+    },
 };
 use serde_json::Value;
 
@@ -48,6 +50,231 @@ impl<'a> SwitchSettings<'a> {
             dirty,
         }
     }
+}
+
+pub(super) fn default_windows_options_settings(
+    window: &adw::ApplicationWindow,
+) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder()
+        .title(tr("Default Windows options"))
+        .description(tr(
+            "Defaults apply to Windows apps unless an app has its own setting.",
+        ))
+        .build();
+    let row = adw::ActionRow::builder()
+        .title(tr("Windows system defaults"))
+        .subtitle(tr("Choose which system options inherited Windows apps use."))
+        .build();
+    let configure = text_button(tr("Configure…"));
+    configure.set_valign(gtk::Align::Center);
+    row.add_suffix(&configure);
+    group.add(&row);
+    let owner = window.downgrade();
+    configure.connect_clicked(move |_| {
+        if let Some(window) = owner.upgrade() {
+            open_global_options_window(&window);
+        }
+    });
+    group
+}
+
+fn open_global_options_window(parent: &adw::ApplicationWindow) {
+    let initial = installer()
+        .map(|manager| manager.windows_global_options())
+        .unwrap_or_default();
+    let dialog = adw::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title(tr("Default Windows options"))
+        .default_width(640)
+        .default_height(680)
+        .resizable(true)
+        .build();
+    let toolbar = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&adw::WindowTitle::new(
+        tr("Default Windows options"),
+        "",
+    )));
+    let cancel = text_button(tr("Cancel"));
+    let reset = text_button(tr("Reset"));
+    let save = text_button(tr("Save"));
+    save.add_css_class("suggested-action");
+    header.pack_start(&cancel);
+    header.pack_end(&save);
+    header.pack_end(&reset);
+    toolbar.add_top_bar(&header);
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    let note = home_label(
+        tr("Apps with a custom value keep it. Set MangoHud or GameMode here to apply that default to inherited Windows apps."),
+        "dim-label",
+    );
+    note.set_wrap(true);
+    content.append(&note);
+
+    let system_group = adw::PreferencesGroup::builder()
+        .title(tr("System options"))
+        .build();
+    let mango = global_switch_row(
+        &system_group,
+        "FPS counter (MangoHud)",
+        initial.system.mango_hud.unwrap_or(false),
+    );
+    let game_mode = global_switch_row(
+        &system_group,
+        "Enable GameMode",
+        initial.system.game_mode.unwrap_or(false),
+    );
+    content.append(&system_group);
+
+    let status = gtk::Label::new(Some(tr("Settings are ready.")));
+    status.set_xalign(0.0);
+    status.set_wrap(true);
+    status.add_css_class("dim-label");
+    content.append(&status);
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .child(&content)
+        .build();
+    toolbar.set_content(Some(&scroll));
+    dialog.set_content(Some(&toolbar));
+
+    let rows = [
+        mango.downgrade(),
+        game_mode.downgrade(),
+    ];
+    let resetting = Rc::new(Cell::new(false));
+    let reset_to_defaults = Rc::new(Cell::new(false));
+    save.set_sensitive(false);
+    for row in [&mango, &game_mode] {
+        let resetting = resetting.clone();
+        let reset_to_defaults = reset_to_defaults.clone();
+        let save = save.downgrade();
+        let status = status.downgrade();
+        row.connect_active_notify(move |_| {
+            if resetting.get() {
+                return;
+            }
+            reset_to_defaults.set(false);
+            if let Some(save) = save.upgrade() {
+                save.set_sensitive(true);
+            }
+            if let Some(status) = status.upgrade() {
+                status.set_text(tr("Unsaved changes"));
+            }
+        });
+    }
+
+    reset.connect_clicked({
+        let rows = rows.clone();
+        let resetting = resetting.clone();
+        let reset_to_defaults = reset_to_defaults.clone();
+        let save = save.downgrade();
+        let status = status.downgrade();
+        move |_| {
+            resetting.set(true);
+            for row in &rows {
+                if let Some(row) = row.upgrade() {
+                    row.set_active(false);
+                }
+            }
+            resetting.set(false);
+            reset_to_defaults.set(true);
+            if let Some(save) = save.upgrade() {
+                save.set_sensitive(true);
+            }
+            if let Some(status) = status.upgrade() {
+                status.set_text(tr("Built-in defaults selected. Save to apply them."));
+            }
+        }
+    });
+
+    let dialog_for_save = dialog.downgrade();
+    let status_for_save = status.downgrade();
+    let save_for_save = save.downgrade();
+    let initial_for_save = initial.clone();
+    let reset_for_save = reset_to_defaults.clone();
+    save.connect_clicked(move |button| {
+        let values = rows
+            .iter()
+            .map(|row| row.upgrade().map(|row| row.is_active()))
+            .collect::<Option<Vec<_>>>();
+        let Some(values) = values else {
+            return;
+        };
+        let options = if reset_for_save.get() {
+            WindowsOptions::default()
+        } else {
+            let mut options = initial_for_save.clone();
+            options.system.mango_hud = Some(values[0]);
+            options.system.game_mode = Some(values[1]);
+            options
+        };
+        button.set_sensitive(false);
+        if let Some(status) = status_for_save.upgrade() {
+            status.set_text(tr("Saving Windows defaults…"));
+            status.remove_css_class("error");
+        }
+        let dialog = dialog_for_save.clone();
+        let button = save_for_save.clone();
+        let status = status_for_save.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let result = gio::spawn_blocking(move || {
+                installer()?.save_windows_global_options(&options)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(PackliftError::Message(
+                    tr("The operation ended unexpectedly.").into(),
+                ))
+            });
+            match result {
+                Ok(()) => {
+                    if let Some(dialog) = dialog.upgrade() {
+                        dialog.close();
+                    }
+                }
+                Err(error) => {
+                    if let Some(status) = status.upgrade() {
+                        status.set_text(&error.to_string());
+                        status.add_css_class("error");
+                    }
+                    if let Some(button) = button.upgrade() {
+                        button.set_sensitive(true);
+                    }
+                }
+            }
+        });
+    });
+    cancel.connect_clicked({
+        let dialog = dialog.downgrade();
+        move |_| {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+        }
+    });
+    dialog.present();
+}
+
+fn global_switch_row(
+    group: &adw::PreferencesGroup,
+    title: &'static str,
+    active: bool,
+) -> adw::SwitchRow {
+    let row = adw::SwitchRow::builder()
+        .title(tr(title))
+        .active(active)
+        .build();
+    row.update_property(&[gtk::accessible::Property::Label(tr(title))]);
+    group.add(&row);
+    row
 }
 
 pub(super) fn launch_settings(
@@ -117,6 +344,9 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
         return;
     };
     let initial = windows_options_for_record(record);
+    let global = installer()
+        .map(|manager| manager.windows_global_options())
+        .unwrap_or_default();
     let initial_runtime = record["runtime"] == "proton";
     let initial_path = record["proton_path"].as_str().map(PathBuf::from);
     let executable = record["exports"][0]["wine_args"][0]
@@ -376,29 +606,58 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
         false,
     );
     let default_runner = initial.runner.clone();
+    let inherited_runner = global.runner.clone();
     let (dxvk, _, _) = add_switch(
         &compatibility_group.0,
         "Enable DXVK",
         default_runner.dxvk,
-        SwitchSettings::new(&groups, compatibility_group.1, true, false, &status, &dirty),
+        SwitchSettings::new(
+            &groups,
+            compatibility_group.1,
+            inherited_runner.dxvk.unwrap_or(true),
+            false,
+            &status,
+            &dirty,
+        ),
     );
     let (vkd3d, _, _) = add_switch(
         &compatibility_group.0,
         "Enable VKD3D-Proton",
         default_runner.vkd3d,
-        SwitchSettings::new(&groups, compatibility_group.1, true, false, &status, &dirty),
+        SwitchSettings::new(
+            &groups,
+            compatibility_group.1,
+            inherited_runner.vkd3d.unwrap_or(true),
+            false,
+            &status,
+            &dirty,
+        ),
     );
     let (esync, _, _) = add_switch(
         &compatibility_group.0,
         "Enable Esync",
         default_runner.esync,
-        SwitchSettings::new(&groups, compatibility_group.1, true, false, &status, &dirty),
+        SwitchSettings::new(
+            &groups,
+            compatibility_group.1,
+            inherited_runner.esync.unwrap_or(true),
+            false,
+            &status,
+            &dirty,
+        ),
     );
     let (fsync, _, _) = add_switch(
         &compatibility_group.0,
         "Enable Fsync",
         default_runner.fsync,
-        SwitchSettings::new(&groups, compatibility_group.1, true, false, &status, &dirty),
+        SwitchSettings::new(
+            &groups,
+            compatibility_group.1,
+            inherited_runner.fsync.unwrap_or(true),
+            false,
+            &status,
+            &dirty,
+        ),
     );
     let proton_help = home_label(
         tr("These controls apply to Proton. They remain saved when Wine is selected."),
@@ -418,29 +677,57 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
         &runner_advanced_group,
         "Enable fullscreen FSR",
         default_runner.fsr,
-        SwitchSettings::new(&groups, runner_advanced_index, false, true, &status, &dirty),
+        SwitchSettings::new(
+            &groups,
+            runner_advanced_index,
+            inherited_runner.fsr.unwrap_or(false),
+            true,
+            &status,
+            &dirty,
+        ),
     );
     let (battleye, _, _) = add_switch(
         &runner_advanced_group,
         "Enable BattlEye runtime support",
         default_runner.battleye_runtime,
-        SwitchSettings::new(&groups, runner_advanced_index, false, true, &status, &dirty),
+        SwitchSettings::new(
+            &groups,
+            runner_advanced_index,
+            inherited_runner.battleye_runtime.unwrap_or(false),
+            true,
+            &status,
+            &dirty,
+        ),
     );
     let (easy_eac, _, _) = add_switch(
         &runner_advanced_group,
         "Enable Easy Anti-Cheat runtime support",
         default_runner.easy_anti_cheat_runtime,
-        SwitchSettings::new(&groups, runner_advanced_index, false, true, &status, &dirty),
+        SwitchSettings::new(
+            &groups,
+            runner_advanced_index,
+            inherited_runner.easy_anti_cheat_runtime.unwrap_or(false),
+            true,
+            &status,
+            &dirty,
+        ),
     );
     let debug = adw::ComboRow::builder()
         .title(tr("Output debugging info"))
         .build();
-    debug.set_model(Some(&gtk::StringList::new(&[
-        tr("Inherit (Off)"),
-        tr("Off"),
-        tr("Basic"),
-        tr("Verbose"),
-    ])));
+    let inherited_debug = match inherited_runner.debug_level.as_deref().unwrap_or("off") {
+        "basic" => tr("Basic"),
+        "verbose" => tr("Verbose"),
+        _ => tr("Off"),
+    };
+    let debug_labels = [
+        tr("Inherit ({value})").replace("{value}", inherited_debug),
+        tr("Off").to_owned(),
+        tr("Basic").to_owned(),
+        tr("Verbose").to_owned(),
+    ];
+    let debug_label_refs = debug_labels.iter().map(String::as_str).collect::<Vec<_>>();
+    debug.set_model(Some(&gtk::StringList::new(&debug_label_refs)));
     debug.set_selected(match default_runner.debug_level.as_deref() {
         None => 0,
         Some("off") => 1,
@@ -531,17 +818,32 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
             }
         }
     });
+    let inherited_system = global.system.clone();
     let (mango, _, _) = add_switch(
         &system_group,
         "FPS counter (MangoHud)",
         initial.system.mango_hud,
-        SwitchSettings::new(&groups, system_index, false, false, &status, &dirty),
+        SwitchSettings::new(
+            &groups,
+            system_index,
+            inherited_system.mango_hud.unwrap_or(false),
+            false,
+            &status,
+            &dirty,
+        ),
     );
     let (game_mode, _, _) = add_switch(
         &system_group,
         "Enable GameMode",
         initial.system.game_mode,
-        SwitchSettings::new(&groups, system_index, false, false, &status, &dirty),
+        SwitchSettings::new(
+            &groups,
+            system_index,
+            inherited_system.game_mode.unwrap_or(false),
+            false,
+            &status,
+            &dirty,
+        ),
     );
 
     let (scope_toggle_group, scope_toggle_index) = add_group(
@@ -555,7 +857,14 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
         &scope_toggle_group,
         "Enable Gamescope",
         initial.system.gamescope,
-        SwitchSettings::new(&groups, scope_toggle_index, false, false, &status, &dirty),
+        SwitchSettings::new(
+            &groups,
+            scope_toggle_index,
+            inherited_system.gamescope.unwrap_or(false),
+            false,
+            &status,
+            &dirty,
+        ),
     );
     let (scope_group, scope_index) = add_group(
         &system_options,
@@ -568,7 +877,14 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
         &scope_group,
         "Enable HDR (experimental)",
         initial.system.hdr,
-        SwitchSettings::new(&groups, scope_index, false, true, &status, &dirty),
+        SwitchSettings::new(
+            &groups,
+            scope_index,
+            inherited_system.hdr.unwrap_or(false),
+            true,
+            &status,
+            &dirty,
+        ),
     );
     let resolution = adw::EntryRow::builder()
         .title(tr("Game resolution"))
@@ -1500,5 +1816,36 @@ fn runtime_names_wrap_instead_of_losing_the_version_suffix() {
         assert!(layout.line_count() > 1);
         assert!(!layout.is_ellipsized());
         assert_eq!(layout.text(), name);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn windows_defaults_settings_panel_is_available_and_inherited_switches_use_global_value() {
+    crate::with_gtk_test(|| {
+        let app = adw::Application::builder()
+            .application_id("io.github.luis_gustavo_git_hub.Packlift.WindowsSettingsTest")
+            .build();
+        let window = adw::ApplicationWindow::new(&app);
+        let panel = default_windows_options_settings(&window);
+        assert!(panel.first_child().is_some());
+
+        let groups = Rc::new(RefCell::new(Vec::<SearchGroup>::new()));
+        let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let (group, group_index) = add_group(&page, &groups, "Runner defaults", "runner", false);
+        let status = gtk::Label::new(Some("Ready"));
+        let dirty = Rc::new(Cell::new(false));
+        let (value, row, switch) = add_switch(
+            &group,
+            "Enable DXVK",
+            None,
+            SwitchSettings::new(&groups, group_index, false, false, &status, &dirty),
+        );
+        assert!(!switch.is_active());
+        assert_eq!(row.subtitle().as_deref(), Some("Inherited · Off"));
+
+        switch.set_active(true);
+        assert_eq!(value.get(), Some(true));
+        assert_eq!(row.subtitle().as_deref(), Some("Custom for this app"));
     });
 }
