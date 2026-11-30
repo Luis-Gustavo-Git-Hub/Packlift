@@ -1900,7 +1900,8 @@ fn windows_options_open_inside_the_existing_details_screen() {
         let app = adw::Application::builder()
             .application_id("io.github.luis_gustavo_git_hub.Packlift.InlineWindowsOptionsTest")
             .build();
-        let window = adw::ApplicationWindow::new(&app);
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let window = adw::ApplicationWindow::builder().application(&app).build();
         let record = serde_json::json!({
             "id": "inline-options-test",
             "name": "A very long Windows game title that should wrap",
