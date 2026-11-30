@@ -67,7 +67,15 @@ jobs:
       - name: Validate the installed bundle
         run: |
           flatpak install --user --noninteractive ./Packlift-x86_64.flatpak
+          # A locally installed bundle has no app remote to fetch related refs from.
+          # Install the same runtime extensions that the Flathub app remote autodownloads.
+          flatpak install --user --noninteractive flathub \
+            org.freedesktop.Platform.VulkanLayer.gamescope//25.08 \
+            org.freedesktop.Platform.VulkanLayer.MangoHud//25.08
           deployment="$(flatpak info --user --show-location io.github.luis_gustavo_git_hub.Packlift)"
+          metadata="$(flatpak info --user --show-metadata io.github.luis_gustavo_git_hub.Packlift)"
+          grep -Fq '[Extension org.freedesktop.Platform.VulkanLayer.gamescope]' <<<"$metadata"
+          grep -Fq '[Extension org.freedesktop.Platform.VulkanLayer.MangoHud]' <<<"$metadata"
           dbus-run-session -- flatpak run --command=sh io.github.luis_gustavo_git_hub.Packlift -ec '
             command -v flatpak-spawn
             command -v gamescope

@@ -26,14 +26,14 @@
     "org.freedesktop.Platform.VulkanLayer.gamescope": {
       "directory": "lib/extensions/vulkan/gamescope",
       "version": "25.08",
-      "autodownload": true,
+      "no-autodownload": false,
       "autodelete": false,
       "add-ld-path": "lib"
     },
     "org.freedesktop.Platform.VulkanLayer.MangoHud": {
       "directory": "lib/extensions/vulkan/MangoHud",
       "version": "25.08",
-      "autodownload": true,
+      "no-autodownload": false,
       "autodelete": false,
       "add-ld-path": "lib"
     }
