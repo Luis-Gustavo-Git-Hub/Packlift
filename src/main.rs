@@ -1245,6 +1245,7 @@ fn library_detail(
     settings.add_css_class("packlift-library-detail-row");
     match method {
         "wine" => {
+            settings.remove_css_class("packlift-library-detail-row");
             let current = current.clone();
             settings.append(&windows_ui::launch_settings(
                 window,

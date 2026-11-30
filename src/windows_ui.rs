@@ -135,6 +135,7 @@ fn open_global_options_window(parent: &adw::ApplicationWindow) {
     let status = gtk::Label::new(Some(tr("Settings are ready.")));
     status.set_xalign(0.0);
     status.set_wrap(true);
+    status.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     status.add_css_class("dim-label");
     content.append(&status);
     let scroll = gtk::ScrolledWindow::builder()
@@ -279,9 +280,9 @@ pub(super) fn launch_settings(
     saved: impl Fn(Value) + 'static,
 ) -> gtk::Box {
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    let Some(id) = record["id"].as_str().map(str::to_owned) else {
+    if record["id"].as_str().is_none() {
         return panel;
-    };
+    }
     let group = adw::PreferencesGroup::builder()
         .title(tr("Windows launch options"))
         .description(tr(
@@ -291,6 +292,8 @@ pub(super) fn launch_settings(
     let row = adw::ActionRow::builder()
         .title(tr("Configure Windows options"))
         .subtitle(runtime_summary(record))
+        .title_lines(2)
+        .subtitle_lines(3)
         .build();
     let configure = text_button(tr("Configure…"));
     configure.add_css_class("suggested-action");
@@ -299,27 +302,72 @@ pub(super) fn launch_settings(
     group.add(&row);
     panel.append(&group);
 
-    let owner = window.downgrade();
-    let record = record.clone();
+    let current = Rc::new(RefCell::new(record.clone()));
     let saved = Rc::new(saved);
     let saved_row = row.downgrade();
+    let current_saved = current.clone();
+    let saved_callback = saved.clone();
     let save_and_refresh: Rc<dyn Fn(Value)> = Rc::new(move |record| {
+        *current_saved.borrow_mut() = record.clone();
         if let Some(row) = saved_row.upgrade() {
             row.set_subtitle(&runtime_summary(&record));
         }
-        saved(record);
+        saved_callback(record);
     });
-    configure.connect_clicked(move |_| {
-        if let Some(window) = owner.upgrade() {
-            open_options_window(&window, &record, save_and_refresh.clone());
+
+    let editor_host = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let revealer = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideDown)
+        .transition_duration(180)
+        .reveal_child(false)
+        .child(&editor_host)
+        .build();
+
+    let note = home_label(tr("Configure options directly on this screen."), "dim-label");
+    note.set_wrap(true);
+    note.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    panel.append(&note);
+    panel.append(&revealer);
+
+    let host = editor_host.downgrade();
+    let reveal = revealer.downgrade();
+    let configure_button = configure.downgrade();
+    let on_cancel: Rc<dyn Fn()> = Rc::new(move || {
+        if let Some(host) = host.upgrade() {
+            while let Some(child) = host.first_child() {
+                host.remove(&child);
+            }
+        }
+        if let Some(revealer) = reveal.upgrade() {
+            revealer.set_reveal_child(false);
+        }
+        if let Some(button) = configure_button.upgrade() {
+            button.set_visible(true);
         }
     });
-    let note = home_label(
-        tr("Choose a runtime, configure compatibility and performance options, then save them together."),
-        "dim-label",
-    );
-    panel.append(&note);
-    let _ = id;
+
+    let owner = window.downgrade();
+    let host_for_open = editor_host.downgrade();
+    let reveal_for_open = revealer.downgrade();
+    let button_for_open = configure.downgrade();
+    configure.connect_clicked(move |_| {
+        let (Some(window), Some(host), Some(revealer), Some(button)) = (
+            owner.upgrade(),
+            host_for_open.upgrade(),
+            reveal_for_open.upgrade(),
+            button_for_open.upgrade(),
+        ) else {
+            return;
+        };
+        button.set_visible(false);
+        host.append(&windows_options_editor(
+            &window,
+            &current.borrow().clone(),
+            save_and_refresh.clone(),
+            on_cancel.clone(),
+        ));
+        revealer.set_reveal_child(true);
+    });
     panel
 }
 
@@ -335,9 +383,14 @@ fn runtime_summary(record: &Value) -> String {
     }
 }
 
-fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: Rc<dyn Fn(Value)>) {
+fn windows_options_editor(
+    parent: &adw::ApplicationWindow,
+    record: &Value,
+    saved: Rc<dyn Fn(Value)>,
+    cancel_editor: Rc<dyn Fn()>,
+) -> gtk::Box {
     let Some(id) = record["id"].as_str().map(str::to_owned) else {
-        return;
+        return gtk::Box::new(gtk::Orientation::Vertical, 0);
     };
     let initial = windows_options_for_record(record);
     let global = installer()
@@ -350,16 +403,8 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
         .unwrap_or_default()
         .to_owned();
 
-    let dialog = adw::Window::builder()
-        .transient_for(parent)
-        .modal(true)
-        .title(tr("Windows options"))
-        .default_width(960)
-        .default_height(780)
-        .resizable(true)
-        .build();
-    let toolbar = adw::ToolbarView::new();
-    let header = adw::HeaderBar::new();
+    let editor = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    editor.add_css_class("packlift-windows-options-editor");
     let cancel = text_button(tr("Cancel"));
     let save = text_button(tr("Save"));
     save.add_css_class("suggested-action");
@@ -370,20 +415,26 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
     advanced_toggle.update_property(&[gtk::accessible::Property::Label(tr(
         "Show advanced options",
     ))]);
-    let title = adw::WindowTitle::new(tr("Windows options"), record["name"].as_str().unwrap_or(""));
-    header.set_title_widget(Some(&title));
-    header.pack_start(&cancel);
-    header.pack_end(&save);
-    header.pack_end(&advanced_box);
-    toolbar.add_top_bar(&header);
-
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    body.set_margin_start(16);
-    body.set_margin_end(16);
-    body.set_margin_top(12);
-    body.set_margin_bottom(12);
+    let heading = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    heading.append(&home_label(tr("Windows options"), "title-3"));
+    let app_name = home_label(record["name"].as_str().unwrap_or(""), "dim-label");
+    app_name.set_wrap(true);
+    app_name.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    heading.append(&app_name);
+    body.append(&heading);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let action_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    action_spacer.set_hexpand(true);
+    actions.append(&cancel);
+    actions.append(&action_spacer);
+    actions.append(&advanced_box);
+    actions.append(&save);
+    body.append(&actions);
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some(tr("Search options")));
+    search.set_hexpand(true);
     body.append(&search);
 
     let stack = gtk::Stack::new();
@@ -392,18 +443,21 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
     stack.set_vexpand(true);
     let switcher = gtk::StackSwitcher::new();
     switcher.set_stack(Some(&stack));
-    switcher.set_halign(gtk::Align::Center);
+    switcher.set_halign(gtk::Align::Fill);
+    switcher.set_hexpand(true);
+    let switcher_widget = switcher.clone().upcast::<gtk::Widget>();
+    wrap_widget_labels(&switcher_widget);
     body.append(&switcher);
     body.append(&stack);
     let status = gtk::Label::new(Some(tr("Settings are ready.")));
     status.set_xalign(0.0);
     status.set_wrap(true);
+    status.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     status.add_css_class("dim-label");
     body.append(&status);
     let dirty = Rc::new(Cell::new(false));
     save.set_sensitive(false);
-    toolbar.set_content(Some(&body));
-    dialog.set_content(Some(&toolbar));
+    editor.append(&body);
 
     let groups = Rc::new(RefCell::new(Vec::<SearchGroup>::new()));
     let pages = [
@@ -417,12 +471,8 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
         let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
         page.set_margin_top(8);
         page.set_margin_bottom(8);
-        let scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vscrollbar_policy(gtk::PolicyType::Automatic)
-            .child(&page)
-            .build();
-        stack.add_titled(&scroll, Some(name), label);
+        page.set_hexpand(true);
+        stack.add_titled(&page, Some(name), label);
         page_boxes.insert(name, page);
     }
     let game_info = page_boxes.remove("game-info").expect("Game info page");
@@ -485,7 +535,7 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
     browse.set_valign(gtk::Align::Center);
     browse.set_tooltip_text(Some(tr("Choose working directory…")));
     directory.add_suffix(&browse);
-    let owner = dialog.downgrade();
+    let owner = parent.downgrade();
     let target = directory.downgrade();
     browse.connect_clicked(move |_| {
         if let Some(parent) = owner.upgrade() {
@@ -574,6 +624,8 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
         tr("Use one NAME=VALUE pair per line. Values are passed as environment variables, never as shell commands."),
         "dim-label",
     );
+    env_help.set_wrap(true);
+    env_help.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     game_options.append(&env_help);
 
     let runtime_group = add_group(&runner_options, &groups, "Runtime", "runner-options", false);
@@ -659,6 +711,8 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
         tr("These controls apply to Proton. They remain saved when Wine is selected."),
         "dim-label",
     );
+    proton_help.set_wrap(true);
+    proton_help.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     runner_options.append(&proton_help);
     let proton_group = compatibility_group.0.clone();
 
@@ -776,6 +830,8 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
         tr("These switches request Proton compatibility runtimes. Game and anti-cheat support still depends on the publisher."),
         "dim-label",
     );
+    anti_cheat_note.set_wrap(true);
+    anti_cheat_note.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     runner_options.append(&anti_cheat_note);
 
     let (system_group, system_index) = add_group(
@@ -787,6 +843,7 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
     );
     let capability_note = gtk::Label::new(Some(tr("Checking optional launch tools…")));
     capability_note.set_wrap(true);
+    capability_note.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     capability_note.set_xalign(0.0);
     capability_note.add_css_class("dim-label");
     system_options.append(&capability_note);
@@ -1083,7 +1140,7 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
     let initial_runtime_load = initial_runtime;
     let started = Rc::new(Cell::new(false));
     let started_load = started.clone();
-    dialog.connect_map(move |_| {
+    body.connect_map(move |_| {
         if started_load.replace(true) {
             return;
         }
@@ -1239,7 +1296,6 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
         hdr.clone(),
     );
     let dirty_save = dirty.clone();
-    let dialog_save = dialog.downgrade();
     let (
         directory,
         arguments,
@@ -1437,7 +1493,6 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
             .and_then(glib::WeakRef::upgrade)
             .map(|app| app.hold());
         let button = button.downgrade();
-        let dialog = dialog_save.clone();
         let status = status.downgrade();
         let content = content.downgrade();
         let saved = saved.clone();
@@ -1468,8 +1523,12 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
                 Ok(record) => {
                     dirty.set(false);
                     saved(record);
-                    if let Some(dialog) = dialog.upgrade() {
-                        dialog.close();
+                    if let Some(status) = status.upgrade() {
+                        status.set_text(tr("Windows options saved."));
+                        status.remove_css_class("error");
+                    }
+                    if let Some(button) = button.upgrade() {
+                        button.set_sensitive(false);
                     }
                 }
                 Err(error) => {
@@ -1482,46 +1541,9 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
         });
     });
 
-    cancel.connect_clicked({
-        let dialog = dialog.downgrade();
-        move |_| {
-            if let Some(dialog) = dialog.upgrade() {
-                dialog.close();
-            }
-        }
-    });
-
-    let dirty_close = dirty.clone();
-    let close_guard = Rc::new(Cell::new(false));
-    let close_guard_signal = close_guard.clone();
-    dialog.connect_close_request(move |window| {
-        if close_guard_signal.get() || !dirty_close.get() {
-            return gtk::glib::Propagation::Proceed;
-        }
-        let confirm = adw::MessageDialog::new(
-            Some(window),
-            Some(tr("Discard unsaved changes?")),
-            Some(tr("Your Windows options have not been saved.")),
-        );
-        confirm.add_response("keep", tr("Continue editing"));
-        confirm.add_response("discard", tr("Discard"));
-        confirm.set_default_response(Some("keep"));
-        confirm.set_close_response("keep");
-        let dirty = dirty_close.clone();
-        let guard = close_guard.clone();
-        let window = window.downgrade();
-        confirm.connect_response(Some("discard"), move |_, _| {
-            dirty.set(false);
-            guard.set(true);
-            if let Some(window) = window.upgrade() {
-                window.close();
-            }
-        });
-        confirm.present();
-        gtk::glib::Propagation::Stop
-    });
+    cancel.connect_clicked(move |_| cancel_editor());
     filter_options(&groups, "", false, &stack);
-    dialog.present();
+    editor
 }
 
 fn add_group(
@@ -1555,11 +1577,29 @@ fn track(
     keywords: &str,
     advanced: bool,
 ) {
+    let widget = widget.clone().upcast::<gtk::Widget>();
+    if let Ok(row) = widget.clone().downcast::<adw::ActionRow>() {
+        row.set_title_lines(2);
+        row.set_subtitle_lines(3);
+    }
     groups.borrow_mut()[group].rows.push((
-        widget.clone().upcast(),
+        widget,
         keywords.to_ascii_lowercase(),
         advanced,
     ));
+}
+
+fn wrap_widget_labels(widget: &gtk::Widget) {
+    if let Ok(label) = widget.clone().downcast::<gtk::Label>() {
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::None);
+    }
+    let mut child = widget.first_child();
+    while let Some(child_widget) = child {
+        wrap_widget_labels(&child_widget);
+        child = child_widget.next_sibling();
+    }
 }
 
 fn add_switch(
@@ -1769,6 +1809,38 @@ fn runtime_name_label() -> gtk::Label {
 }
 
 #[cfg(test)]
+fn find_button(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+    if let Ok(button) = root.clone().downcast::<gtk::Button>() {
+        if button.label().as_deref() == Some(label) {
+            return Some(button);
+        }
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Some(button) = find_button(&widget, label) {
+            return Some(button);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+#[cfg(test)]
+fn find_stack(root: &gtk::Widget) -> Option<gtk::Stack> {
+    if let Ok(stack) = root.clone().downcast::<gtk::Stack>() {
+        return Some(stack);
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Some(stack) = find_stack(&widget) {
+            return Some(stack);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+#[cfg(test)]
 #[test]
 fn options_search_finds_advanced_rows_and_selects_their_tab() {
     crate::with_gtk_test(|| {
@@ -1817,6 +1889,55 @@ fn runtime_names_wrap_instead_of_losing_the_version_suffix() {
         assert!(layout.line_count() > 1);
         assert!(!layout.is_ellipsized());
         assert_eq!(layout.text(), name);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn windows_options_open_inside_the_existing_details_screen() {
+    crate::with_gtk_test(|| {
+        let app = adw::Application::builder()
+            .application_id("io.github.luis_gustavo_git_hub.Packlift.InlineWindowsOptionsTest")
+            .build();
+        let window = adw::ApplicationWindow::new(&app);
+        let record = serde_json::json!({
+            "id": "inline-options-test",
+            "name": "A very long Windows game title that should wrap",
+            "method": "wine",
+            "runtime": "proton",
+            "exports": [{ "wine_args": ["/games/example/game.exe"] }]
+        });
+        let panel = launch_settings(&window, &record, |_| {});
+        window.set_content(Some(&panel));
+        let details = window.child().expect("details content");
+
+        let configure = find_button(&details, tr("Configure…")).expect("configure button");
+        configure.emit_clicked();
+
+        assert_eq!(window.child().as_ref(), Some(&details));
+        let stack = find_stack(&details).expect("inline options tabs");
+        assert!(stack.child_by_name("runner-options").is_some());
+        assert!(stack.child_by_name("system-options").is_some());
+        assert_eq!(app.windows().len(), 1);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn windows_option_rows_allow_long_labels_and_subtitles_to_wrap() {
+    crate::with_gtk_test(|| {
+        let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let groups = Rc::new(RefCell::new(Vec::<SearchGroup>::new()));
+        let (group, index) = add_group(&page, &groups, "Runner", "runner-options", false);
+        let row = adw::ActionRow::builder()
+            .title("Long option name that needs multiple lines")
+            .subtitle("Long option description that should wrap on a narrow details panel")
+            .build();
+        group.add(&row);
+        track(&groups, index, &row, "long option", false);
+
+        assert_eq!(row.title_lines(), 2);
+        assert_eq!(row.subtitle_lines(), 3);
     });
 }
 

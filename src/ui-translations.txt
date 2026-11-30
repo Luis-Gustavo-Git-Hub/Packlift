@@ -593,6 +593,8 @@ Defaults apply to Windows apps unless an app has its own setting.|Os padrões va
 Windows system defaults|Padrões do sistema para Windows|||
 Choose which system options inherited Windows apps use.|Escolha quais opções do sistema os apps Windows que herdam configurações vão usar.|||
 Configure…|Configurar…|||
+Configure options directly on this screen.|Configure as opções diretamente nesta tela.|||
+Windows options saved.|Opções do Windows salvas.|||
 System options|Opções do sistema|||
 Apps with a custom value keep it. Set MangoHud or GameMode here to apply that default to inherited Windows apps.|Apps com um valor personalizado mantêm esse valor. Defina o MangoHud ou o GameMode aqui para aplicar o padrão aos apps Windows que herdarem a configuração.|||
 Built-in defaults selected. Save to apply them.|Padrões internos selecionados. Salve para aplicá-los.|||
