@@ -228,10 +228,15 @@ fn start_next() {
     ACTIVE.with(|active| active.set(true));
     phase(id, |entry| entry.phase = Phase::Running);
     let (sender, receiver) = mpsc::channel();
+    let progress_tracker = Arc::new(Mutex::new(ProgressTracker::default()));
     let worker = gio::spawn_blocking(move || {
         with_cancellation_token(cancellation, || {
             task(Arc::new(move |line| {
-                if let Some(progress) = describe_progress(line) {
+                let progress = progress_tracker
+                    .lock()
+                    .ok()
+                    .and_then(|mut tracker| describe_progress_with_tracker(line, &mut tracker));
+                if let Some(progress) = progress {
                     let _ = sender.send(progress);
                 }
             }))
@@ -451,8 +456,90 @@ fn describe_progress(line: &str) -> Option<Progress> {
     None
 }
 
+#[derive(Default)]
+struct ProgressTracker {
+    ostree_chunk_count: Option<u32>,
+    ostree_download_total: Option<u64>,
+    ostree_downloaded: u64,
+}
+
+fn describe_progress_with_tracker(line: &str, tracker: &mut ProgressTracker) -> Option<Progress> {
+    let line = line.trim();
+    if let Some((chunks, total)) = ostree_chunk_download_total(line) {
+        tracker.ostree_chunk_count = Some(chunks);
+        tracker.ostree_download_total = Some(total);
+        tracker.ostree_downloaded = 0;
+        return Some(Progress {
+            downloaded: Some(0),
+            download_total: Some(total),
+            ..Progress::stage(
+                "Downloading system update",
+                "Receiving files for the system update.",
+            )
+        });
+    }
+    if let Some((current, total, bytes)) = ostree_completed_chunk(line) {
+        if tracker.ostree_chunk_count == Some(total) {
+            tracker.ostree_downloaded = tracker.ostree_downloaded.saturating_add(bytes);
+            let percent = tracker
+                .ostree_download_total
+                .filter(|total| *total > 0)
+                .map(|total| {
+                    ((u128::from(tracker.ostree_downloaded) * 100) / u128::from(total)) as u8
+                })
+                .unwrap_or_else(|| ((u64::from(current) * 100) / u64::from(total)) as u8);
+            return Some(Progress {
+                item: Some((current, total)),
+                percent: Some(percent.min(100)),
+                downloaded: Some(tracker.ostree_downloaded),
+                download_total: tracker.ostree_download_total,
+                ..Progress::stage(
+                    "Downloading system update",
+                    "Receiving files for the system update.",
+                )
+            });
+        }
+    }
+    describe_progress(line)
+}
+
+fn ostree_chunk_download_total(line: &str) -> Option<(u32, u64)> {
+    let size = line.strip_prefix("ostree chunk layers needed: ")?;
+    let (count, size) = size.split_once('(')?;
+    let count = count.trim().parse::<u32>().ok()?;
+    let size = size.trim().trim_end_matches(')');
+    let (total, _) = transfer_sizes(size);
+    Some((count, total?))
+}
+
+fn ostree_completed_chunk(line: &str) -> Option<(u32, u32, u64)> {
+    let line = line.strip_prefix('[')?;
+    let (count, detail) = line.split_once("] Fetching ostree chunk ")?;
+    if !(detail.ends_with("...done") || detail.ends_with("…done")) {
+        return None;
+    }
+    let (current, total) = count.split_once('/')?;
+    let (current, total) = (current.parse::<u32>().ok()?, total.parse::<u32>().ok()?);
+    if current == 0 || current > total {
+        return None;
+    }
+    let size = detail.split_once('(')?.1.split_once(')')?.0;
+    let (bytes, _) = transfer_sizes(size);
+    Some((current, total, bytes?))
+}
+
 fn system_progress(line: &str) -> Option<Progress> {
     let line = line.trim();
+    if let Some((current, total)) = rpm_ostree_chunk_progress(line) {
+        return Some(Progress {
+            item: Some((current, total)),
+            percent: Some(((u64::from(current) * 100) / u64::from(total)) as u8),
+            ..Progress::stage(
+                "Downloading system update",
+                "Receiving files for the system update.",
+            )
+        });
+    }
     let (stage, explanation) =
         if line == "Requesting a system reboot" || line.starts_with("Restarting system") {
             (
@@ -531,6 +618,17 @@ fn system_progress(line: &str) -> Option<Progress> {
         download_total,
         ..Progress::stage(stage, explanation)
     })
+}
+
+fn rpm_ostree_chunk_progress(line: &str) -> Option<(u32, u32)> {
+    let line = line.strip_prefix('[')?;
+    let (count, detail) = line.split_once("] Fetching ostree chunk ")?;
+    if !(detail.ends_with("...done") || detail.ends_with("…done")) {
+        return None;
+    }
+    let (current, total) = count.split_once('/')?;
+    let (current, total) = (current.parse::<u32>().ok()?, total.parse::<u32>().ok()?);
+    (current > 0 && current <= total).then_some((current, total))
 }
 
 fn transfer_sizes(text: &str) -> (Option<u64>, Option<u64>) {
@@ -716,18 +814,25 @@ impl RunningCard {
         self.explanation.set_text(tr(progress.explanation));
         let mut details = Vec::new();
         if let Some((current, total)) = progress.item {
+            let label = if progress.stage == "Downloading system update" {
+                "Downloaded chunk {current} of {total}"
+            } else {
+                "Component {current} of {total}"
+            };
             details.push(
-                tr("Component {current} of {total}")
+                tr(label)
                     .replace("{current}", &current.to_string())
                     .replace("{total}", &total.to_string()),
             );
         }
         if let Some(percent) = progress.percent {
-            details.push(if progress.item.is_some() {
-                tr("{percent}% of this component").replace("{percent}", &percent.to_string())
-            } else {
-                format!("{percent}%")
-            });
+            details.push(
+                if progress.item.is_some() && progress.stage != "Downloading system update" {
+                    tr("{percent}% of this component").replace("{percent}", &percent.to_string())
+                } else {
+                    format!("{percent}%")
+                },
+            );
             self.bar.set_fraction(f64::from(percent) / 100.0);
         }
         if let Some(downloaded) = progress.downloaded {
@@ -854,6 +959,38 @@ mod tests {
     fn system_progress_reports_stages_and_real_percentages() {
         let reboot = system_progress("Requesting a system reboot").unwrap();
         assert_eq!(reboot.stage, "Restarting system");
+
+        let chunk =
+            system_progress("[3/7] Fetching ostree chunk e757b8ce14e9c4f9b92 (2.6 MB)...done")
+                .unwrap();
+        assert_eq!(chunk.stage, "Downloading system update");
+        assert_eq!(chunk.item, Some((3, 7)));
+        assert_eq!(chunk.percent, Some(42));
+        assert!(system_progress("[3/7] Fetching ostree chunk abc (2.6 MB)...").is_none());
+
+        let mut tracker = ProgressTracker::default();
+        let total = describe_progress_with_tracker(
+            "ostree chunk layers needed: 7 (356.6 MB)",
+            &mut tracker,
+        )
+        .unwrap();
+        assert_eq!(total.stage, "Downloading system update");
+        assert_eq!(total.downloaded, Some(0));
+        assert_eq!(total.download_total, Some(356_600_000));
+        let first = describe_progress_with_tracker(
+            "[1/7] Fetching ostree chunk abc (25.2 MB)...done",
+            &mut tracker,
+        )
+        .unwrap();
+        assert_eq!(first.item, Some((1, 7)));
+        assert_eq!(first.downloaded, Some(25_200_000));
+        assert_eq!(first.percent, Some(7));
+        let second = describe_progress_with_tracker(
+            "[2/7] Fetching ostree chunk def (19.3 MB)...done",
+            &mut tracker,
+        )
+        .unwrap();
+        assert_eq!(second.downloaded, Some(44_500_000));
 
         let checking = describe_progress("Checking for system updates").unwrap();
         assert_eq!(checking.stage, "Checking for system updates");

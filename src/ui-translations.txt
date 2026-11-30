@@ -347,6 +347,7 @@ Looking for a new system version or package updates.|Buscando uma nova versão d
 Preparing a new system deployment. A restart applies it.|Preparando a nova versão do sistema. Reinicie para aplicá-la.|||
 Downloading and applying system package updates.|Baixando e instalando atualizações dos pacotes do sistema.|||
 Downloading system update|Baixando atualização do sistema|||
+Downloaded chunk {current} of {total}|Bloco baixado {current} de {total}|||
 Receiving files for the system update.|Recebendo arquivos para a atualização do sistema.|||
 Downloaded {amount}|{amount} baixados|||
 Downloaded {amount} of {total}|{amount} de {total} baixados|||
@@ -474,6 +475,7 @@ Checking for system updates|Verificando atualizações do sistema|||
 Staging the system update|Preparando a atualização do sistema|||
 Installing system updates|Instalando atualizações do sistema|||
 System update available|Há uma atualização do sistema disponível|||
+No new system deployment was created; checking again.|Nenhuma nova implantação do sistema foi criada; verificando novamente.|||
 System update support is unavailable for this distribution.|O suporte a atualizações do sistema não está disponível nesta distribuição.|||
 rpm-ostree cannot check updates until an update policy is enabled.|O rpm-ostree não consegue verificar atualizações até que uma política de atualização esteja ativada.|||
 Could not read the system update check result. See the Packlift log.|Não foi possível ler o resultado da verificação do sistema. Consulte o registro do Packlift.|||

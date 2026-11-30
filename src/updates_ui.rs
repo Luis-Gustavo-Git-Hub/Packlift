@@ -3,7 +3,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -908,6 +911,14 @@ fn apply_automatic_flatpaks(log: LogHandler) -> Result<()> {
 
 fn update_system(log: LogHandler, noninteractive: bool) -> Result<bool> {
     let _operation = operation(&packlift_data_dir())?;
+    let no_update_available = Arc::new(AtomicBool::new(false));
+    let observed_no_update = no_update_available.clone();
+    let log: LogHandler = Arc::new(move |line| {
+        if rpm_ostree_reports_no_upgrade(line) {
+            observed_no_update.store(true, Ordering::Relaxed);
+        }
+        log(line);
+    });
     let runner = Runner::new(None, log)?;
     let available = check_system(&runner)?;
     record_last_check(Source::System, now_epoch());
@@ -916,7 +927,12 @@ fn update_system(log: LogHandler, noninteractive: bool) -> Result<bool> {
             install_system_update(&runner, updater, noninteractive)?;
         }
     }
-    Ok(available.available)
+    Ok(available.available && !no_update_available.load(Ordering::Relaxed))
+}
+
+fn rpm_ostree_reports_no_upgrade(line: &str) -> bool {
+    line.trim().eq_ignore_ascii_case("No upgrade available.")
+        || line.trim().eq_ignore_ascii_case("No upgrade available")
 }
 
 fn apply_due_update(source: Source, log: LogHandler, background: bool) -> Result<()> {
@@ -2188,6 +2204,11 @@ impl Section {
             move |result| match result {
                 Ok(value) => {
                     *completed.backend.borrow_mut() = None;
+                    if source == Source::System && value == Some(serde_json::Value::Bool(false)) {
+                        completed
+                            .status
+                            .set_text(tr("No new system deployment was created; checking again."));
+                    }
                     if completed.source == Source::Flatpaks {
                         edit_update_state(|state| {
                             state["flatpak_auto_error"] = serde_json::Value::Null
@@ -2203,7 +2224,7 @@ impl Section {
             move || {
                 released.busy.set(false);
                 released.update.set_sensitive(true);
-                if released.status.text() == tr("Applying updates…") {
+                if source == Source::System || released.status.text() == tr("Applying updates…") {
                     released.refresh();
                     if released.backend.borrow().is_none() {
                         refresh_visible_sections();
@@ -2580,6 +2601,13 @@ pub(super) fn attach(
 #[cfg(test)]
 mod flatpak_update_tests {
     use super::*;
+
+    #[test]
+    fn rpm_ostree_no_upgrade_message_is_detected_as_a_noop() {
+        assert!(rpm_ostree_reports_no_upgrade("No upgrade available."));
+        assert!(rpm_ostree_reports_no_upgrade(" no upgrade available "));
+        assert!(!rpm_ostree_reports_no_upgrade("Staging deployment...done"));
+    }
 
     #[test]
     fn legacy_and_empty_flatpak_checks_do_not_consume_the_daily_installation_slot() {
