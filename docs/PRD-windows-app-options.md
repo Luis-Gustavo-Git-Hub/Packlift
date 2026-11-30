@@ -1,7 +1,9 @@
 # PRD: Opções avançadas para apps e jogos Windows
 
-**Status:** proposta pronta para implementação  
-**Data:** 29/11/2026  
+**Status:** implementação v1 em validação; editor de preferências globais fica para uma fase posterior
+
+**Data:** 29/11/2026
+
 **Escopo:** configurações por app Windows no Packlift, inspiradas nas telas Runner options e System options do Lutris
 
 ## Resumo
@@ -9,6 +11,10 @@
 Adicionar aos programas Windows da biblioteca uma tela de opções por abas, com controles de runtime, compatibilidade, gráficos, desempenho e execução. A experiência deve permitir pesquisar opções, distinguir configurações herdadas das substituídas pelo app e salvar todas as mudanças juntas.
 
 O Packlift usa Wine e UMU/GE-Proton, não o runtime do Lutris. Os nomes e comportamentos das opções devem refletir os recursos que o Packlift realmente oferece. Integrações opcionais do host não serão instaladas silenciosamente.
+
+### Acompanhamento da implementação
+
+A v1 implementa as quatro abas, busca, controles avançados, edição por app, migração dos flags antigos, validação e integração segura dos wrappers opcionais. Preferências `null` herdam os padrões atuais do Packlift. A tela para editar preferências globais foi adiada conforme permitido por WINOPT-17; esta v1 não apresenta um editor global. A conclusão depende de todos os jobs de CI passarem.
 
 ## Problema
 

@@ -28,6 +28,7 @@ jobs:
       - name: Run tests and validate desktop integration
         run: |
           xvfb-run -a make test
+          cargo test --locked --no-default-features
           make install DESTDIR="$RUNNER_TEMP/flatapk-install"
           desktop-file-validate data/io.github.luis_gustavo_git_hub.Packlift.desktop
           appstreamcli validate --no-net data/io.github.luis_gustavo_git_hub.Packlift.metainfo.xml

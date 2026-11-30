@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
@@ -42,6 +43,431 @@ pub struct WindowsLaunchOptions {
     pub disable_vkd3d: bool,
     pub disable_esync: bool,
     pub disable_fsync: bool,
+    pub advanced: WindowsOptions,
+}
+
+/// Versioned, per-program runner and host integration overrides.
+/// `None` means that the app should inherit the corresponding global setting.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowsOptions {
+    pub runner: WindowsRunnerOptions,
+    pub system: WindowsSystemOptions,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowsRunnerOptions {
+    pub dxvk: Option<bool>,
+    pub vkd3d: Option<bool>,
+    pub esync: Option<bool>,
+    pub fsync: Option<bool>,
+    pub fsr: Option<bool>,
+    pub battleye_runtime: Option<bool>,
+    pub easy_anti_cheat_runtime: Option<bool>,
+    pub dll_overrides: Option<Vec<DllOverride>>,
+    pub debug_level: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DllOverride {
+    pub name: String,
+    /// Wine override order: `native`, `builtin`, `native,builtin`, or `builtin,native`.
+    pub mode: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowsSystemOptions {
+    pub gpu: Option<String>,
+    pub mango_hud: Option<bool>,
+    pub gamescope: Option<bool>,
+    pub hdr: Option<bool>,
+    pub resolution: Option<String>,
+    pub window_mode: Option<String>,
+    pub fps_limit: Option<u16>,
+    pub cpu_limit: Option<u16>,
+    pub game_mode: Option<bool>,
+    pub prefer_system_libraries: Option<bool>,
+}
+
+/// Read current settings, translating legacy Proton flags on first access.
+pub fn windows_options_for_record(record: &Value) -> WindowsOptions {
+    if record["windows_options_version"]
+        .as_u64()
+        .unwrap_or_default()
+        >= 1
+    {
+        return serde_json::from_value(record["windows_options"].clone()).unwrap_or_default();
+    }
+
+    let legacy = &record["wine_options"];
+    WindowsOptions {
+        runner: WindowsRunnerOptions {
+            dxvk: Some(!legacy["disable_dxvk"].as_bool().unwrap_or(false)),
+            vkd3d: Some(!legacy["disable_vkd3d"].as_bool().unwrap_or(false)),
+            esync: Some(!legacy["disable_esync"].as_bool().unwrap_or(false)),
+            fsync: Some(!legacy["disable_fsync"].as_bool().unwrap_or(false)),
+            dll_overrides: Some(Vec::new()),
+            ..WindowsRunnerOptions::default()
+        },
+        ..WindowsOptions::default()
+    }
+}
+
+fn store_windows_options(record: &mut Value, options: &WindowsOptions) {
+    let serialized = serde_json::to_value(options).unwrap_or_else(|_| json!({}));
+    let existing = record["windows_options"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let mut merged = existing;
+    if let Some(groups) = serialized.as_object() {
+        for (group_name, serialized_group) in groups {
+            let mut group = merged
+                .get(group_name)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(fields) = serialized_group.as_object() {
+                group.extend(fields.clone());
+            }
+            merged.insert(group_name.clone(), Value::Object(group));
+        }
+    }
+    record["windows_options"] = Value::Object(merged);
+    record["windows_options_version"] = json!(1);
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowsCapabilities {
+    pub tools: BTreeSet<String>,
+    pub allowed_cpus: Option<String>,
+    pub gpus: Vec<WindowsGpu>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsGpu {
+    pub id: String,
+    pub name: String,
+}
+
+fn inherited<T: Clone>(app: &Option<T>, global: &Option<T>, fallback: Option<T>) -> Option<T> {
+    app.clone().or_else(|| global.clone()).or(fallback)
+}
+
+fn resolve_windows_options(app: &WindowsOptions, global: &WindowsOptions) -> WindowsOptions {
+    WindowsOptions {
+        runner: WindowsRunnerOptions {
+            dxvk: inherited(&app.runner.dxvk, &global.runner.dxvk, Some(true)),
+            vkd3d: inherited(&app.runner.vkd3d, &global.runner.vkd3d, Some(true)),
+            esync: inherited(&app.runner.esync, &global.runner.esync, Some(true)),
+            fsync: inherited(&app.runner.fsync, &global.runner.fsync, Some(true)),
+            fsr: inherited(&app.runner.fsr, &global.runner.fsr, Some(false)),
+            battleye_runtime: inherited(
+                &app.runner.battleye_runtime,
+                &global.runner.battleye_runtime,
+                Some(false),
+            ),
+            easy_anti_cheat_runtime: inherited(
+                &app.runner.easy_anti_cheat_runtime,
+                &global.runner.easy_anti_cheat_runtime,
+                Some(false),
+            ),
+            dll_overrides: inherited(
+                &app.runner.dll_overrides,
+                &global.runner.dll_overrides,
+                Some(Vec::new()),
+            ),
+            debug_level: inherited(
+                &app.runner.debug_level,
+                &global.runner.debug_level,
+                Some("off".into()),
+            ),
+        },
+        system: WindowsSystemOptions {
+            gpu: inherited(&app.system.gpu, &global.system.gpu, Some("auto".into())),
+            mango_hud: inherited(&app.system.mango_hud, &global.system.mango_hud, Some(false)),
+            gamescope: inherited(&app.system.gamescope, &global.system.gamescope, Some(false)),
+            hdr: inherited(&app.system.hdr, &global.system.hdr, Some(false)),
+            resolution: inherited(&app.system.resolution, &global.system.resolution, None),
+            window_mode: inherited(
+                &app.system.window_mode,
+                &global.system.window_mode,
+                Some("fullscreen".into()),
+            ),
+            fps_limit: inherited(&app.system.fps_limit, &global.system.fps_limit, None),
+            cpu_limit: inherited(&app.system.cpu_limit, &global.system.cpu_limit, None),
+            game_mode: inherited(&app.system.game_mode, &global.system.game_mode, Some(false)),
+            prefer_system_libraries: inherited(
+                &app.system.prefer_system_libraries,
+                &global.system.prefer_system_libraries,
+                Some(false),
+            ),
+        },
+    }
+}
+
+fn validate_windows_options(options: &WindowsOptions) -> Result<()> {
+    if options
+        .runner
+        .debug_level
+        .as_deref()
+        .is_some_and(|level| !matches!(level, "off" | "basic" | "verbose"))
+    {
+        return Err(PackliftError::Message(
+            "Choose a valid Windows diagnostic level.".into(),
+        ));
+    }
+    if options
+        .runner
+        .dll_overrides
+        .as_ref()
+        .is_some_and(|overrides| {
+            overrides.iter().any(|entry| {
+                entry.name.is_empty()
+                    || entry.name.len() > 128
+                    || !entry.name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                    })
+                    || !matches!(
+                        entry.mode.as_str(),
+                        "native" | "builtin" | "native,builtin" | "builtin,native"
+                    )
+            })
+        })
+    {
+        return Err(PackliftError::Message(
+            "Enter a valid DLL name and override mode.".into(),
+        ));
+    }
+    if options
+        .system
+        .resolution
+        .as_deref()
+        .is_some_and(|resolution| parse_resolution(resolution).is_none())
+    {
+        return Err(PackliftError::Message(
+            "Enter a valid game resolution such as 1920x1080.".into(),
+        ));
+    }
+    if options
+        .system
+        .fps_limit
+        .is_some_and(|fps| !(1..=1000).contains(&fps))
+    {
+        return Err(PackliftError::Message(
+            "Enter an FPS limit between 1 and 1000.".into(),
+        ));
+    }
+    if options.system.cpu_limit == Some(0) {
+        return Err(PackliftError::Message(
+            "The CPU limit must be at least one core.".into(),
+        ));
+    }
+    if options
+        .system
+        .window_mode
+        .as_deref()
+        .is_some_and(|mode| !matches!(mode, "fullscreen" | "borderless" | "windowed"))
+    {
+        return Err(PackliftError::Message(
+            "Choose a valid Gamescope window mode.".into(),
+        ));
+    }
+    if options
+        .system
+        .gpu
+        .as_deref()
+        .is_some_and(|gpu| gpu != "auto" && !gpu.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err(PackliftError::Message(
+            "Choose Auto or a detected GPU.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_resolution(value: &str) -> Option<(u32, u32)> {
+    let (width, height) = value.split_once('x')?;
+    if width.is_empty() || height.is_empty() {
+        return None;
+    }
+    let width = width.parse::<u32>().ok()?;
+    let height = height.parse::<u32>().ok()?;
+    ((320..=16_384).contains(&width) && (200..=16_384).contains(&height)).then_some((width, height))
+}
+
+fn first_cpus(allowed: &str, count: u16) -> Option<String> {
+    let mut cpus = Vec::<u32>::new();
+    for item in allowed.split(',') {
+        let (start, end) = if let Some((start, end)) = item.trim().split_once('-') {
+            (start.parse::<u32>().ok()?, end.parse::<u32>().ok()?)
+        } else {
+            let cpu = item.trim().parse::<u32>().ok()?;
+            (cpu, cpu)
+        };
+        if start > end
+            || end > 65_535
+            || cpus.len().saturating_add((end - start + 1) as usize) > 4096
+        {
+            return None;
+        }
+        cpus.extend(start..=end);
+    }
+    if count == 0 || cpus.len() < count as usize {
+        return None;
+    }
+    let cpus = &cpus[..count as usize];
+    let mut ranges = Vec::<String>::new();
+    let mut start = cpus[0];
+    let mut end = start;
+    for &cpu in &cpus[1..] {
+        if cpu == end + 1 {
+            end = cpu;
+        } else {
+            ranges.push(if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            });
+            start = cpu;
+            end = cpu;
+        }
+    }
+    ranges.push(if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    });
+    Some(ranges.join(","))
+}
+
+fn parse_taskset_cpus(output: &str) -> Option<String> {
+    let list = output
+        .lines()
+        .find_map(|line| line.rsplit_once(':').map(|(_, value)| value.trim()))?;
+    (!list.is_empty() && first_cpus(list, 1).is_some()).then(|| list.to_owned())
+}
+
+fn parse_switcheroo_gpus(output: &str) -> Vec<WindowsGpu> {
+    let mut gpus = Vec::new();
+    let mut current: Option<WindowsGpu> = None;
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(id) = line.strip_prefix("Device:") {
+            if let Some(gpu) = current.take().filter(|gpu| !gpu.name.is_empty()) {
+                gpus.push(gpu);
+            }
+            let id = id.trim();
+            if id.bytes().all(|byte| byte.is_ascii_digit()) && !id.is_empty() {
+                current = Some(WindowsGpu {
+                    id: id.to_owned(),
+                    name: String::new(),
+                });
+            }
+        } else if let Some(name) = line.strip_prefix("Name:") {
+            if let Some(gpu) = current.as_mut() {
+                gpu.name = name.trim().to_owned();
+            }
+        }
+    }
+    if let Some(gpu) = current.filter(|gpu| !gpu.name.is_empty()) {
+        gpus.push(gpu);
+    }
+    gpus
+}
+
+fn wrap_windows_system_command(
+    argv: &[String],
+    options: &WindowsSystemOptions,
+    capabilities: &WindowsCapabilities,
+) -> (Vec<String>, Vec<String>) {
+    let mut command = argv.to_vec();
+    let mut unavailable = Vec::new();
+    let wants = |tool: &str| capabilities.tools.contains(tool);
+
+    if options.gamescope == Some(true) {
+        if wants("gamescope") {
+            let mut wrapper = vec!["gamescope".into()];
+            match options.window_mode.as_deref().unwrap_or("fullscreen") {
+                "fullscreen" => wrapper.push("-f".into()),
+                "borderless" => wrapper.push("-b".into()),
+                _ => {}
+            }
+            if let Some((width, height)) = options.resolution.as_deref().and_then(parse_resolution)
+            {
+                wrapper.extend([
+                    "-w".into(),
+                    width.to_string(),
+                    "-h".into(),
+                    height.to_string(),
+                ]);
+            }
+            if let Some(fps) = options.fps_limit {
+                wrapper.extend(["-r".into(), fps.to_string()]);
+            }
+            if options.hdr == Some(true) {
+                wrapper.push("--hdr-enabled".into());
+            }
+            wrapper.push("--".into());
+            wrapper.extend(command);
+            command = wrapper;
+        } else {
+            unavailable.push("Gamescope".into());
+        }
+    }
+    if options.mango_hud == Some(true) {
+        if wants("mangohud") {
+            let mut wrapper = vec!["mangohud".into()];
+            wrapper.extend(command);
+            command = wrapper;
+        } else {
+            unavailable.push("MangoHud".into());
+        }
+    }
+    if options.game_mode == Some(true) {
+        if wants("gamemoderun") {
+            let mut wrapper = vec!["gamemoderun".into()];
+            wrapper.extend(command);
+            command = wrapper;
+        } else {
+            unavailable.push("GameMode".into());
+        }
+    }
+    if let Some(count) = options.cpu_limit {
+        if wants("taskset") {
+            if let Some(allowed) = capabilities.allowed_cpus.as_deref() {
+                if let Some(cpus) = first_cpus(allowed, count) {
+                    let mut wrapper = vec!["taskset".into(), "-c".into(), cpus, "--".into()];
+                    wrapper.extend(command);
+                    command = wrapper;
+                } else {
+                    unavailable.push("CPU limit (the requested cores are unavailable)".into());
+                }
+            } else {
+                unavailable.push("CPU limit (CPU affinity could not be detected)".into());
+            }
+        } else {
+            unavailable.push("CPU limit (taskset)".into());
+        }
+    }
+    if let Some(gpu) = options.gpu.as_deref().filter(|gpu| *gpu != "auto") {
+        if wants("switcherooctl") && capabilities.gpus.iter().any(|device| device.id == gpu) {
+            let mut wrapper = vec![
+                "switcherooctl".into(),
+                "launch".into(),
+                "--gpu".into(),
+                gpu.into(),
+                "--".into(),
+            ];
+            wrapper.extend(command);
+            command = wrapper;
+        } else {
+            unavailable.push("Selected GPU".into());
+        }
+    }
+    (command, unavailable)
 }
 
 impl Installer {
@@ -2042,6 +2468,7 @@ fi"#
     fn sync_app_menu_entry(&self, app: &mut Value) -> Result<()> {
         let windows = app["method"] == "wine";
         let proton = windows && app["runtime"] == "proton";
+        let windows_options = windows.then(|| windows_options_for_record(app));
         let local = app["method"] == "local";
         let appimage = is_host_appimage(app);
         let local_desktop = local.then(|| self.local_menu_path(app)).flatten();
@@ -2080,6 +2507,19 @@ fi"#
         if windows {
             if proton && apply_default_proton(&mut argv) {
                 entry["argv"] = json!(argv);
+            }
+            let effective = resolve_windows_options(
+                windows_options.as_ref().expect("Windows app options"),
+                &WindowsOptions::default(),
+            );
+            let (wrapped, unavailable) =
+                wrap_windows_argv(&argv, &effective.system, &self.windows_capabilities());
+            argv = wrapped;
+            if !unavailable.is_empty() {
+                self.runner.write(&format!(
+                    "Some optional Windows menu launch settings were skipped: {}",
+                    unavailable.join(", ")
+                ));
             }
             argv = windows_desktop_command(&argv);
             let window_id = entry["wine_args"][0]
@@ -2485,6 +2925,7 @@ fi"#
         proton_path: Option<&Path>,
         options: WindowsLaunchOptions,
     ) -> Result<Value> {
+        validate_windows_options(&options.advanced)?;
         if !host_access_available() {
             return Err(PackliftError::HostAccessRequired);
         }
@@ -2559,11 +3000,17 @@ fi"#
         arguments.extend(extra_arguments);
         let environment = parse_windows_environment(&options.environment)?;
         let game_id = normalize_game_id(&options.game_id)?;
+        let effective_options =
+            resolve_windows_options(&options.advanced, &WindowsOptions::default());
+        let disable_dxvk = effective_options.runner.dxvk == Some(false);
+        let disable_vkd3d = effective_options.runner.vkd3d == Some(false);
+        let disable_esync = effective_options.runner.esync == Some(false);
+        let disable_fsync = effective_options.runner.fsync == Some(false);
         for (key, value) in [
-            ("PROTON_USE_WINED3D", options.disable_dxvk),
-            ("PROTON_NO_D3D12", options.disable_vkd3d),
-            ("PROTON_NO_ESYNC", options.disable_esync),
-            ("PROTON_NO_FSYNC", options.disable_fsync),
+            ("PROTON_USE_WINED3D", disable_dxvk),
+            ("PROTON_NO_D3D12", disable_vkd3d),
+            ("PROTON_NO_ESYNC", disable_esync),
+            ("PROTON_NO_FSYNC", disable_fsync),
         ] {
             if value && environment.contains_key(key) {
                 return Err(PackliftError::Message(format!(
@@ -2610,12 +3057,13 @@ fi"#
             wine.prefix = game_prefix_for_record(&self.data, &record, id, &wine.runtime)
                 .ok_or_else(|| PackliftError::Message("Invalid game identifier.".into()))?;
         }
-        wine.extra_env = environment.clone();
+        wine.extra_env =
+            windows_runner_environment(&environment, &effective_options, runtime, &self.data, id)?;
         for (key, value) in [
-            ("PROTON_USE_WINED3D", options.disable_dxvk),
-            ("PROTON_NO_D3D12", options.disable_vkd3d),
-            ("PROTON_NO_ESYNC", options.disable_esync),
-            ("PROTON_NO_FSYNC", options.disable_fsync),
+            ("PROTON_USE_WINED3D", disable_dxvk),
+            ("PROTON_NO_D3D12", disable_vkd3d),
+            ("PROTON_NO_ESYNC", disable_esync),
+            ("PROTON_NO_FSYNC", disable_fsync),
         ] {
             if value {
                 wine.extra_env.insert(key.into(), "1".into());
@@ -2638,18 +3086,23 @@ fi"#
         let argv = wine.command("wine", &arguments, cwd);
         let mut updated = record.clone();
         updated["runtime"] = json!(wine.runtime);
-        updated["proton_path"] = json!(proton_path);
+        updated["proton_path"] = if runtime == "proton" {
+            json!(proton_path)
+        } else {
+            record["proton_path"].clone()
+        };
         updated["game_id"] = json!(game_id);
         updated["isolated_prefix"] = json!(isolated);
         updated["launch_directory"] = json!(options.working_directory);
         updated["launch_arguments"] = json!(options.arguments);
         updated["launch_environment"] = json!(environment);
         updated["wine_options"] = json!({
-            "disable_dxvk": options.disable_dxvk,
-            "disable_vkd3d": options.disable_vkd3d,
-            "disable_esync": options.disable_esync,
-            "disable_fsync": options.disable_fsync,
+            "disable_dxvk": disable_dxvk,
+            "disable_vkd3d": disable_vkd3d,
+            "disable_esync": disable_esync,
+            "disable_fsync": disable_fsync,
         });
+        store_windows_options(&mut updated, &options.advanced);
         updated["exports"][0]["argv"] = json!(argv);
         if let Err(error) = self
             .sync_app_menu_entry(&mut updated)
@@ -2689,8 +3142,22 @@ fi"#
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        if app["method"] == "wine" && app["runtime"] == "proton" {
-            apply_default_proton(&mut command);
+        if app["method"] == "wine" {
+            if app["runtime"] == "proton" {
+                apply_default_proton(&mut command);
+            }
+            let options = windows_options_for_record(app);
+            let effective = resolve_windows_options(&options, &WindowsOptions::default());
+            let capabilities = self.windows_capabilities();
+            let (wrapped, unavailable) =
+                wrap_windows_argv(&command, &effective.system, &capabilities);
+            command = wrapped;
+            if !unavailable.is_empty() {
+                self.runner.write(&format!(
+                    "Some optional Windows launch settings were skipped: {}",
+                    unavailable.join(", ")
+                ));
+            }
         }
         if app["sandbox_only"].as_bool() == Some(true) {
             self.runner.start_in_sandbox(&command)
@@ -2700,6 +3167,50 @@ fi"#
             self.runner.start_detached(&command)
         } else {
             self.runner.start(&command)
+        }
+    }
+
+    pub fn windows_capabilities(&self) -> WindowsCapabilities {
+        let tools = [
+            "gamescope",
+            "mangohud",
+            "gamemoderun",
+            "taskset",
+            "switcherooctl",
+        ]
+        .into_iter()
+        .filter(|tool| self.runner.available(tool))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+        let allowed_cpus = tools
+            .contains("taskset")
+            .then(|| {
+                self.runner
+                    .capture(
+                        &[
+                            "taskset".into(),
+                            "-pc".into(),
+                            std::process::id().to_string(),
+                        ],
+                        false,
+                    )
+                    .ok()
+                    .and_then(|output| parse_taskset_cpus(&output))
+            })
+            .flatten();
+        let gpus = tools
+            .contains("switcherooctl")
+            .then(|| {
+                self.runner
+                    .capture(&["switcherooctl".into(), "list".into()], false)
+                    .map(|output| parse_switcheroo_gpus(&output))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        WindowsCapabilities {
+            tools,
+            allowed_cpus,
+            gpus,
         }
     }
 
@@ -3848,6 +4359,104 @@ fn parse_windows_environment(input: &str) -> Result<BTreeMap<String, String>> {
         environment.insert(key.to_owned(), value.to_owned());
     }
     Ok(environment)
+}
+
+fn windows_runner_environment(
+    base: &BTreeMap<String, String>,
+    options: &WindowsOptions,
+    runtime: &str,
+    data: &Path,
+    id: &str,
+) -> Result<BTreeMap<String, String>> {
+    let mut environment = base.clone();
+    let proton = runtime == "proton";
+    let runner = &options.runner;
+    let mut managed = BTreeMap::new();
+
+    if proton && runner.fsr == Some(true) {
+        managed.insert("WINE_FULLSCREEN_FSR".into(), "1".into());
+    }
+    if proton && runner.battleye_runtime == Some(true) {
+        managed.insert("PROTON_BATTLEYE_RUNTIME".into(), "1".into());
+    }
+    if proton && runner.easy_anti_cheat_runtime == Some(true) {
+        managed.insert("PROTON_EAC_RUNTIME".into(), "1".into());
+    }
+    if let Some(overrides) = runner
+        .dll_overrides
+        .as_ref()
+        .filter(|list| !list.is_empty())
+    {
+        let value = overrides
+            .iter()
+            .map(|entry| {
+                let mode = match entry.mode.as_str() {
+                    "native" => "n",
+                    "builtin" => "b",
+                    "native,builtin" => "n,b",
+                    "builtin,native" => "b,n",
+                    _ => "",
+                };
+                format!("{}={mode}", entry.name)
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        managed.insert("WINEDLLOVERRIDES".into(), value);
+    }
+    if proton {
+        match runner.debug_level.as_deref().unwrap_or("off") {
+            "basic" | "verbose" => {
+                let log_id = short_hash(id)?;
+                let log_directory = data.join("windows").join("logs").join(log_id);
+                fs::create_dir_all(&log_directory)?;
+                fs::set_permissions(&log_directory, fs::Permissions::from_mode(0o700))?;
+                managed.insert("PROTON_LOG".into(), "1".into());
+                managed.insert(
+                    "PROTON_LOG_DIR".into(),
+                    log_directory.to_string_lossy().into_owned(),
+                );
+                if runner.debug_level.as_deref() == Some("verbose") {
+                    managed.insert("WINEDEBUG".into(), "warn+all".into());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (key, value) in managed {
+        if environment.contains_key(&key) {
+            return Err(PackliftError::Message(format!(
+                "Remove {key} from custom environment variables because the selected Windows option manages it."
+            )));
+        }
+        environment.insert(key, value);
+    }
+    Ok(environment)
+}
+
+fn wrap_windows_argv(
+    argv: &[String],
+    options: &WindowsSystemOptions,
+    capabilities: &WindowsCapabilities,
+) -> (Vec<String>, Vec<String>) {
+    if argv.len() >= 3 && argv[0] == "flatpak-spawn" && argv[1] == "--host" {
+        let mut command_index = 2;
+        while command_index < argv.len()
+            && (argv[command_index].starts_with("--env=")
+                || argv[command_index].starts_with("--directory=")
+                || argv[command_index] == "--watch-bus")
+        {
+            command_index += 1;
+        }
+        if command_index < argv.len() {
+            let (wrapped, unavailable) =
+                wrap_windows_system_command(&argv[command_index..], options, capabilities);
+            let mut result = argv[..command_index].to_vec();
+            result.extend(wrapped);
+            return (result, unavailable);
+        }
+    }
+    wrap_windows_system_command(argv, options, capabilities)
 }
 
 pub fn appimage_offset(path: &Path) -> Result<Option<u64>> {
@@ -5833,9 +6442,299 @@ fn find_dir_binary(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        desktop_exec, elevated_command, ico_to_png, toolbox_menu_directory_command,
-        toolbox_package_environment, windows_desktop_command,
+        desktop_exec, elevated_command, first_cpus, ico_to_png, parse_switcheroo_gpus,
+        parse_taskset_cpus, resolve_windows_options, store_windows_options,
+        toolbox_menu_directory_command, toolbox_package_environment, validate_windows_options,
+        windows_desktop_command, windows_options_for_record, windows_runner_environment,
+        wrap_windows_argv, wrap_windows_system_command, DllOverride, WindowsCapabilities,
+        WindowsOptions, WindowsSystemOptions,
     };
+    use serde_json::{json, Value};
+    use std::path::Path;
+
+    #[test]
+    fn windows_options_migrate_legacy_proton_flags_to_positive_controls() {
+        let old = json!({
+            "wine_options": {
+                "disable_dxvk": true,
+                "disable_vkd3d": false,
+                "disable_esync": true,
+                "disable_fsync": false
+            }
+        });
+
+        let options = windows_options_for_record(&old);
+
+        assert_eq!(options.runner.dxvk, Some(false));
+        assert_eq!(options.runner.vkd3d, Some(true));
+        assert_eq!(options.runner.esync, Some(false));
+        assert_eq!(options.runner.fsync, Some(true));
+        assert_eq!(options.runner.dll_overrides, Some(Vec::new()));
+    }
+
+    #[test]
+    fn windows_options_keep_explicit_inheritance_and_unknown_saved_fields() {
+        let mut record = json!({
+            "windows_options_version": 1,
+            "windows_options": {
+                "future_group": {"future_setting": "keep"},
+                "runner": {"future_runner_setting": 17, "dxvk": null},
+                "system": {}
+            },
+            "wine_options": {"disable_dxvk": true}
+        });
+        let options = windows_options_for_record(&record);
+        assert_eq!(options.runner.dxvk, None);
+
+        let mut options = options;
+        options.runner.dll_overrides = Some(vec![DllOverride {
+            name: "d3d11".into(),
+            mode: "native,builtin".into(),
+        }]);
+        store_windows_options(&mut record, &options);
+
+        assert_eq!(record["windows_options_version"], 1);
+        assert_eq!(record["windows_options"]["runner"]["dxvk"], Value::Null);
+        assert_eq!(
+            record["windows_options"]["runner"]["future_runner_setting"],
+            17
+        );
+        assert_eq!(
+            record["windows_options"]["future_group"]["future_setting"],
+            "keep"
+        );
+        assert_eq!(
+            record["windows_options"]["runner"]["dll_overrides"][0]["name"],
+            "d3d11"
+        );
+        assert_eq!(record["wine_options"]["disable_dxvk"], true);
+    }
+
+    #[test]
+    fn windows_options_resolve_app_then_global_then_safe_defaults() {
+        let mut app = WindowsOptions::default();
+        app.runner.dxvk = Some(false);
+        app.system.gamescope = Some(true);
+        let mut global = WindowsOptions::default();
+        global.runner.esync = Some(false);
+        global.system.mango_hud = Some(true);
+
+        let effective = resolve_windows_options(&app, &global);
+
+        assert_eq!(effective.runner.dxvk, Some(false));
+        assert_eq!(effective.runner.esync, Some(false));
+        assert_eq!(effective.runner.fsync, Some(true));
+        assert_eq!(effective.system.gamescope, Some(true));
+        assert_eq!(effective.system.mango_hud, Some(true));
+        assert_eq!(effective.system.gpu.as_deref(), Some("auto"));
+        assert_eq!(effective.system.game_mode, Some(false));
+    }
+
+    #[test]
+    fn windows_options_reject_invalid_external_arguments() {
+        let mut options = WindowsOptions::default();
+        options.system.resolution = Some("1920x1080;touch /tmp/pwned".into());
+        assert!(validate_windows_options(&options).is_err());
+
+        options.system.resolution = None;
+        options.runner.dll_overrides = Some(vec![DllOverride {
+            name: "d3d11;touch".into(),
+            mode: "native".into(),
+        }]);
+        assert!(validate_windows_options(&options).is_err());
+
+        options.runner.dll_overrides = Some(vec![DllOverride {
+            name: "d3d11".into(),
+            mode: "native".into(),
+        }]);
+        options.system.fps_limit = Some(0);
+        assert!(validate_windows_options(&options).is_err());
+    }
+
+    #[test]
+    fn windows_host_features_parse_only_valid_cpu_lists_and_switcheroo_devices() {
+        assert_eq!(
+            parse_taskset_cpus("pid 42's current affinity list: 2-5,8,12-14\n").as_deref(),
+            Some("2-5,8,12-14")
+        );
+        assert_eq!(first_cpus("2-5,8,12-14", 6).as_deref(), Some("2-5,8,12"));
+        assert!(first_cpus("invalid", 1).is_none());
+        assert!(first_cpus("2-3", 5).is_none());
+
+        let gpus = parse_switcheroo_gpus(
+            "Device: 0\n  Name: AMD Radeon Graphics\n  Default: yes\nDevice: 1\n  Name: NVIDIA GeForce RTX\n",
+        );
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[1].id, "1");
+        assert_eq!(gpus[1].name, "NVIDIA GeForce RTX");
+    }
+
+    #[test]
+    fn windows_system_wrappers_build_a_deterministic_argument_vector() {
+        let mut options = WindowsOptions::default();
+        options.system.gamescope = Some(true);
+        options.system.window_mode = Some("fullscreen".into());
+        options.system.resolution = Some("1280x720".into());
+        options.system.fps_limit = Some(60);
+        options.system.mango_hud = Some(true);
+        options.system.game_mode = Some(true);
+        options.system.cpu_limit = Some(2);
+        options.system.gpu = Some("1".into());
+        let capabilities = WindowsCapabilities {
+            tools: [
+                "gamescope",
+                "mangohud",
+                "gamemoderun",
+                "taskset",
+                "switcherooctl",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            allowed_cpus: Some("2-5".into()),
+            gpus: parse_switcheroo_gpus("Device: 1\n Name: NVIDIA GeForce RTX\n"),
+        };
+
+        let (command, unavailable) = wrap_windows_system_command(
+            &["umu-run".into(), "Game.exe".into()],
+            &options.system,
+            &capabilities,
+        );
+
+        assert!(unavailable.is_empty());
+        assert_eq!(
+            command,
+            [
+                "switcherooctl",
+                "launch",
+                "--gpu",
+                "1",
+                "--",
+                "taskset",
+                "-c",
+                "2-3",
+                "--",
+                "gamemoderun",
+                "mangohud",
+                "gamescope",
+                "-f",
+                "-w",
+                "1280",
+                "-h",
+                "720",
+                "-r",
+                "60",
+                "--",
+                "umu-run",
+                "Game.exe"
+            ]
+        );
+    }
+
+    #[test]
+    fn unavailable_windows_wrappers_are_skipped_without_losing_the_game_command() {
+        let mut options = WindowsOptions::default();
+        options.system.mango_hud = Some(true);
+        options.system.gamescope = Some(true);
+
+        let (command, unavailable) = wrap_windows_system_command(
+            &["wine".into(), "Game.exe".into()],
+            &options.system,
+            &WindowsCapabilities::default(),
+        );
+
+        assert_eq!(command, ["wine", "Game.exe"]);
+        assert_eq!(unavailable, ["Gamescope", "MangoHud"]);
+    }
+
+    #[test]
+    fn windows_runner_options_build_only_structured_environment_values() {
+        let mut options = WindowsOptions::default();
+        options.runner.fsr = Some(true);
+        options.runner.battleye_runtime = Some(true);
+        options.runner.easy_anti_cheat_runtime = Some(true);
+        options.runner.dll_overrides = Some(vec![DllOverride {
+            name: "d3d11".into(),
+            mode: "native,builtin".into(),
+        }]);
+        options.runner.debug_level = Some("basic".into());
+        let temp =
+            std::env::temp_dir().join(format!("packlift-test-windows-env-{}", std::process::id()));
+        let env =
+            windows_runner_environment(&Default::default(), &options, "proton", &temp, "app-id")
+                .unwrap();
+
+        assert_eq!(env["WINE_FULLSCREEN_FSR"], "1");
+        assert_eq!(env["PROTON_BATTLEYE_RUNTIME"], "1");
+        assert_eq!(env["PROTON_EAC_RUNTIME"], "1");
+        assert_eq!(env["WINEDLLOVERRIDES"], "d3d11=n,b");
+        assert_eq!(env["PROTON_LOG"], "1");
+        assert!(env["PROTON_LOG_DIR"].contains("/windows/logs/"));
+        assert!(!env.contains_key("WINEDEBUG"));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn managed_windows_environment_does_not_overwrite_custom_values() {
+        let mut options = WindowsOptions::default();
+        options.runner.fsr = Some(true);
+        let base = [("WINE_FULLSCREEN_FSR".into(), "0".into())]
+            .into_iter()
+            .collect();
+        let error = windows_runner_environment(&base, &options, "proton", Path::new("/tmp"), "id")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("WINE_FULLSCREEN_FSR"));
+    }
+
+    #[test]
+    fn windows_wrapper_is_inserted_inside_flatpak_host_invocation() {
+        let argv = [
+            "flatpak-spawn",
+            "--host",
+            "--directory=/home/user",
+            "--env=GAMEID=umu-default",
+            "/home/user/.local/bin/umu-run",
+            "/games/Game.exe",
+        ]
+        .map(str::to_owned);
+        let options = WindowsSystemOptions {
+            mango_hud: Some(true),
+            ..WindowsSystemOptions::default()
+        };
+        let capabilities = WindowsCapabilities {
+            tools: ["mangohud".to_owned()].into_iter().collect(),
+            ..WindowsCapabilities::default()
+        };
+
+        let (command, unavailable) = wrap_windows_argv(&argv, &options, &capabilities);
+
+        assert!(unavailable.is_empty());
+        assert_eq!(
+            command,
+            [
+                "flatpak-spawn",
+                "--host",
+                "--directory=/home/user",
+                "--env=GAMEID=umu-default",
+                "mangohud",
+                "/home/user/.local/bin/umu-run",
+                "/games/Game.exe",
+            ]
+        );
+        assert_eq!(
+            windows_desktop_command(&command),
+            [
+                "/usr/bin/env",
+                "-C",
+                "/home/user",
+                "GAMEID=umu-default",
+                "mangohud",
+                "/home/user/.local/bin/umu-run",
+                "/games/Game.exe",
+            ]
+        );
+    }
 
     #[test]
     fn toolbox_package_scripts_get_writable_container_xdg_menu_paths() {
