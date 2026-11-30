@@ -70,6 +70,10 @@ jobs:
           deployment="$(flatpak info --user --show-location io.github.luis_gustavo_git_hub.Packlift)"
           dbus-run-session -- flatpak run --command=sh io.github.luis_gustavo_git_hub.Packlift -ec '
             command -v flatpak-spawn
+            command -v gamescope
+            command -v mangohud
+            test -x /usr/lib/extensions/vulkan/gamescope/bin/gamescope
+            test -x /usr/lib/extensions/vulkan/MangoHud/bin/mangohud
             icon=icons/hicolor/256x256/apps/io.github.luis_gustavo_git_hub.Packlift.png
             exports="${HOST_XDG_DATA_HOME:-$HOME/.local/share}/flatpak/exports/share"
             test -s "$exports/$icon"

@@ -143,8 +143,12 @@ fn store_windows_options(record: &mut Value, options: &WindowsOptions) {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowsCapabilities {
+    /// Tools available to commands launched on the host.
     pub tools: BTreeSet<String>,
+    /// Tools mounted into this Flatpak application's sandbox.
+    pub sandbox_tools: BTreeSet<String>,
     pub allowed_cpus: Option<String>,
+    pub sandbox_allowed_cpus: Option<String>,
     pub gpus: Vec<WindowsGpu>,
 }
 
@@ -486,6 +490,65 @@ fn wrap_windows_system_command(
         }
     }
     (command, unavailable)
+}
+
+fn windows_options_need_flatpak_tools(
+    options: &WindowsSystemOptions,
+    capabilities: &WindowsCapabilities,
+) -> bool {
+    let requested = [
+        (options.gamescope == Some(true), "gamescope"),
+        (options.mango_hud == Some(true), "mangohud"),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, tool)| enabled.then_some(tool))
+    .collect::<Vec<_>>();
+
+    !requested.is_empty()
+        && requested
+            .iter()
+            .any(|tool| !capabilities.tools.contains(*tool))
+        && requested
+            .iter()
+            .all(|tool| capabilities.sandbox_tools.contains(*tool))
+}
+
+fn umu_command_in_flatpak_sandbox(argv: &[String]) -> Option<Vec<String>> {
+    if argv.get(0).map(String::as_str) != Some("flatpak-spawn")
+        || argv.get(1).map(String::as_str) != Some("--host")
+    {
+        return None;
+    }
+
+    let mut index = 2;
+    let mut directory = None;
+    let mut environment = Vec::new();
+    while let Some(argument) = argv.get(index) {
+        if let Some(path) = argument.strip_prefix("--directory=") {
+            directory = Some(path.to_owned());
+        } else if let Some(value) = argument.strip_prefix("--env=") {
+            environment.push(value.to_owned());
+        } else if argument == "--watch-bus" {
+            // The sandboxed command does not need flatpak-spawn's bus watcher.
+        } else {
+            break;
+        }
+        index += 1;
+    }
+
+    let command = argv.get(index..)?;
+    let runner_index = command.iter().position(|part| {
+        Path::new(part)
+            .file_name()
+            .and_then(|name| name.to_str())
+            == Some("umu-run")
+    })?;
+    let directory = directory?;
+    let mut sandbox_command = vec!["/usr/bin/env".into(), "-C".into(), directory];
+    sandbox_command.extend(environment);
+    sandbox_command.push("/app/bin/umu-run".into());
+    sandbox_command.extend(command.iter().skip(runner_index + 1).cloned());
+    Some(sandbox_command)
 }
 
 impl Installer {
@@ -2543,24 +2606,28 @@ fi"#
             .map(str::to_owned)
             .collect::<Vec<_>>();
         if windows {
-            if proton && apply_default_proton(&mut argv) {
-                entry["argv"] = json!(argv);
+            if proton && self.runner.sandbox {
+                argv = windows_flatpak_shortcut_command(&identifier);
+            } else {
+                if proton && apply_default_proton(&mut argv) {
+                    entry["argv"] = json!(argv);
+                }
+                let global_options = self.windows_global_options();
+                let effective = resolve_windows_options(
+                    windows_options.as_ref().expect("Windows app options"),
+                    &global_options,
+                );
+                let (wrapped, unavailable) =
+                    wrap_windows_argv(&argv, &effective.system, &self.windows_capabilities());
+                argv = wrapped;
+                if !unavailable.is_empty() {
+                    self.runner.write(&format!(
+                        "Some optional Windows menu launch settings were skipped: {}",
+                        unavailable.join(", ")
+                    ));
+                }
+                argv = windows_desktop_command(&argv);
             }
-            let global_options = self.windows_global_options();
-            let effective = resolve_windows_options(
-                windows_options.as_ref().expect("Windows app options"),
-                &global_options,
-            );
-            let (wrapped, unavailable) =
-                wrap_windows_argv(&argv, &effective.system, &self.windows_capabilities());
-            argv = wrapped;
-            if !unavailable.is_empty() {
-                self.runner.write(&format!(
-                    "Some optional Windows menu launch settings were skipped: {}",
-                    unavailable.join(", ")
-                ));
-            }
-            argv = windows_desktop_command(&argv);
             let window_id = entry["wine_args"][0]
                 .as_str()
                 .map(Path::new)
@@ -3181,6 +3248,7 @@ fi"#
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
+        let mut launch_in_sandbox = false;
         if app["method"] == "wine" {
             if app["runtime"] == "proton" {
                 apply_default_proton(&mut command);
@@ -3189,8 +3257,27 @@ fi"#
             let global_options = self.windows_global_options();
             let effective = resolve_windows_options(&options, &global_options);
             let capabilities = self.windows_capabilities();
+            if app["runtime"] == "proton"
+                && self.runner.sandbox
+                && windows_options_need_flatpak_tools(&effective.system, &capabilities)
+            {
+                if let Some(sandbox_command) = umu_command_in_flatpak_sandbox(&command) {
+                    command = sandbox_command;
+                    launch_in_sandbox = true;
+                }
+            }
+            let mut launch_capabilities = capabilities.clone();
+            if launch_in_sandbox {
+                launch_capabilities.tools = capabilities.sandbox_tools.clone();
+                launch_capabilities.tools.retain(|tool| {
+                    matches!(tool.as_str(), "gamescope" | "mangohud" | "taskset")
+                });
+                launch_capabilities.allowed_cpus = capabilities.sandbox_allowed_cpus.clone();
+                // switcherooctl is a host service and cannot be used from this sandbox.
+                launch_capabilities.gpus.clear();
+            }
             let (wrapped, unavailable) =
-                wrap_windows_argv(&command, &effective.system, &capabilities);
+                wrap_windows_argv(&command, &effective.system, &launch_capabilities);
             command = wrapped;
             if !unavailable.is_empty() {
                 self.runner.write(&format!(
@@ -3200,6 +3287,8 @@ fi"#
             }
         }
         if app["sandbox_only"].as_bool() == Some(true) {
+            self.runner.start_in_sandbox(&command)
+        } else if launch_in_sandbox {
             self.runner.start_in_sandbox(&command)
         } else if !host_access_available() {
             Err(PackliftError::HostAccessRequired)
@@ -3211,17 +3300,27 @@ fi"#
     }
 
     pub fn windows_capabilities(&self) -> WindowsCapabilities {
-        let tools = [
+        let tool_names = [
             "gamescope",
             "mangohud",
             "gamemoderun",
             "taskset",
             "switcherooctl",
-        ]
-        .into_iter()
-        .filter(|tool| self.runner.available(tool))
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
+        ];
+        let tools = tool_names
+            .into_iter()
+            .filter(|tool| self.runner.available(tool))
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let sandbox_tools = if self.runner.sandbox {
+            tool_names
+                .into_iter()
+                .filter(|tool| self.runner.available_local(tool))
+                .map(str::to_owned)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let allowed_cpus = tools
             .contains("taskset")
             .then(|| {
@@ -3238,6 +3337,22 @@ fi"#
                     .and_then(|output| parse_taskset_cpus(&output))
             })
             .flatten();
+        let sandbox_allowed_cpus = sandbox_tools
+            .contains("taskset")
+            .then(|| {
+                self.runner
+                    .capture(
+                        &[
+                            "taskset".into(),
+                            "-pc".into(),
+                            std::process::id().to_string(),
+                        ],
+                        true,
+                    )
+                    .ok()
+                    .and_then(|output| parse_taskset_cpus(&output))
+            })
+            .flatten();
         let gpus = if tools.contains("switcherooctl") {
             self.runner
                 .capture(&["switcherooctl".into(), "list".into()], false)
@@ -3248,7 +3363,9 @@ fi"#
         };
         WindowsCapabilities {
             tools,
+            sandbox_tools,
             allowed_cpus,
+            sandbox_allowed_cpus,
             gpus,
         }
     }
@@ -3882,6 +3999,17 @@ fn windows_desktop_command(argv: &[String]) -> Vec<String> {
     );
     result.extend_from_slice(command);
     result
+}
+
+fn windows_flatpak_shortcut_command(program_id: &str) -> Vec<String> {
+    vec![
+        "flatpak".into(),
+        "run".into(),
+        "--command=packlift".into(),
+        APP_ID.into(),
+        "--launch-windows".into(),
+        program_id.into(),
+    ]
 }
 
 fn apply_default_proton(argv: &mut Vec<String>) -> bool {
@@ -6483,10 +6611,11 @@ mod tests {
     use super::{
         desktop_exec, elevated_command, first_cpus, ico_to_png, parse_switcheroo_gpus,
         parse_taskset_cpus, resolve_windows_options, store_windows_options,
-        toolbox_menu_directory_command, toolbox_package_environment, validate_windows_options,
-        windows_desktop_command, windows_options_for_record, windows_runner_environment,
+        toolbox_menu_directory_command, toolbox_package_environment, umu_command_in_flatpak_sandbox,
+        validate_windows_options, windows_desktop_command, windows_flatpak_shortcut_command,
+        windows_options_for_record, windows_options_need_flatpak_tools, windows_runner_environment,
         wrap_windows_argv, wrap_windows_system_command, DllOverride, WindowsCapabilities,
-        WindowsOptions, WindowsSystemOptions,
+        WindowsOptions, WindowsSystemOptions, APP_ID,
     };
     use serde_json::{json, Value};
     use std::path::Path;
@@ -6689,6 +6818,7 @@ mod tests {
             .collect(),
             allowed_cpus: Some("2-5".into()),
             gpus: parse_switcheroo_gpus("Device: 1\n Name: NVIDIA GeForce RTX\n"),
+            ..WindowsCapabilities::default()
         };
 
         let (command, unavailable) = wrap_windows_system_command(
@@ -6828,6 +6958,76 @@ mod tests {
                 "mangohud",
                 "/home/user/.local/bin/umu-run",
                 "/games/Game.exe",
+            ]
+        );
+    }
+
+    #[test]
+    fn flatpak_games_use_the_sandbox_tools_when_the_host_lacks_them() {
+        let options = WindowsSystemOptions {
+            gamescope: Some(true),
+            mango_hud: Some(true),
+            ..WindowsSystemOptions::default()
+        };
+        let capabilities = WindowsCapabilities {
+            sandbox_tools: ["gamescope", "mangohud"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..WindowsCapabilities::default()
+        };
+
+        assert!(windows_options_need_flatpak_tools(
+            &options,
+            &capabilities
+        ));
+        let host_options = WindowsSystemOptions::default();
+        assert!(!windows_options_need_flatpak_tools(
+            &host_options,
+            &capabilities
+        ));
+    }
+
+    #[test]
+    fn flatpak_umu_command_moves_environment_and_working_directory_into_the_sandbox() {
+        let argv = [
+            "flatpak-spawn",
+            "--host",
+            "--directory=/home/user/Games",
+            "--env=GAMEID=umu-123",
+            "--env=PROTONPATH=/home/user/GE Proton",
+            "/home/user/.local/share/Packlift/umu-run",
+            "/home/user/Games/Game.exe",
+            "--fullscreen",
+        ]
+        .map(str::to_owned);
+
+        assert_eq!(
+            umu_command_in_flatpak_sandbox(&argv).unwrap(),
+            [
+                "/usr/bin/env",
+                "-C",
+                "/home/user/Games",
+                "GAMEID=umu-123",
+                "PROTONPATH=/home/user/GE Proton",
+                "/app/bin/umu-run",
+                "/home/user/Games/Game.exe",
+                "--fullscreen",
+            ]
+        );
+    }
+
+    #[test]
+    fn flatpak_windows_menu_shortcut_routes_through_packlift() {
+        assert_eq!(
+            windows_flatpak_shortcut_command("game-123"),
+            [
+                "flatpak",
+                "run",
+                "--command=packlift",
+                APP_ID,
+                "--launch-windows",
+                "game-123",
             ]
         );
     }

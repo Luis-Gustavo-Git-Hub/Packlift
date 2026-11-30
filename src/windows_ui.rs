@@ -1190,7 +1190,12 @@ fn open_options_window(parent: &adw::ApplicationWindow, record: &Value, saved: R
                 ("switcherooctl", "GPU selection"),
             ]
             .into_iter()
-            .filter(|(tool, _)| !capabilities.tools.contains(*tool))
+            .filter(|(tool, _)| {
+                let available = capabilities.tools.contains(*tool)
+                    || (matches!(*tool, "gamescope" | "mangohud")
+                        && capabilities.sandbox_tools.contains(*tool));
+                !available
+            })
             .map(|(_, label)| label)
             .collect::<Vec<_>>();
             if unavailable.is_empty() {

@@ -65,7 +65,7 @@ fn main() -> glib::ExitCode {
         } else {
             APP_ID
         })
-        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
     app.add_main_option(
         "background-updates",
@@ -74,6 +74,14 @@ fn main() -> glib::ExitCode {
         glib::OptionArg::None,
         "Check and install updates in the background",
         None,
+    );
+    app.add_main_option(
+        "launch-windows",
+        glib::Char::from(0_u8),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::String,
+        "Launch a registered Windows program",
+        Some("PROGRAM_ID"),
     );
 
     if !background_updates {
@@ -212,6 +220,33 @@ fn main() -> glib::ExitCode {
             build_home(app);
         }
     });
+    app.connect_command_line(|app, command_line| {
+        let arguments = command_line
+            .arguments()
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        if let Some(id) = windows_launch_id_from_args(&arguments) {
+            if let Err(error) = launch_windows_shortcut(&id) {
+                command_line.printerr(&format!("{error}\n"), &[]);
+                return 1;
+            }
+            return 0;
+        }
+
+        let files = arguments
+            .iter()
+            .skip(1)
+            .filter(|argument| !argument.starts_with('-'))
+            .map(gio::File::for_commandline_arg)
+            .collect::<Vec<_>>();
+        if files.is_empty() {
+            app.activate();
+        } else {
+            app.open(&files, "");
+        }
+        0
+    });
     app.connect_open(|app, files, _hint| {
         for file in files {
             if let Some(path) = file.path() {
@@ -220,6 +255,46 @@ fn main() -> glib::ExitCode {
         }
     });
     app.run()
+}
+
+fn windows_launch_id_from_args(arguments: &[String]) -> Option<String> {
+    let mut arguments = arguments.iter().skip(1);
+    while let Some(argument) = arguments.next() {
+        if let Some(id) = argument.strip_prefix("--launch-windows=") {
+            if valid_windows_program_id(id) {
+                return Some(id.to_owned());
+            }
+        } else if argument == "--launch-windows" {
+            let id = arguments.next()?;
+            if valid_windows_program_id(id) {
+                return Some(id.clone());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn valid_windows_program_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn launch_windows_shortcut(id: &str) -> Result<()> {
+    if !valid_windows_program_id(id) {
+        return Err(PackliftError::Message(
+            "The Windows program identifier is invalid.".into(),
+        ));
+    }
+    let manager = installer()?;
+    let record = manager
+        .library_apps()?
+        .into_iter()
+        .find(|record| record["id"].as_str() == Some(id) && record["method"] == "wine")
+        .ok_or_else(|| PackliftError::Message("The Windows program was not found.".into()))?;
+    manager.launch(&record)
 }
 
 fn installer() -> Result<Installer> {
@@ -3421,5 +3496,38 @@ mod appimage_folder_settings_tests {
             assert!(row.parent().is_some());
             window.close();
         });
+    }
+}
+
+#[cfg(test)]
+mod windows_shortcut_command_tests {
+    use super::{valid_windows_program_id, windows_launch_id_from_args};
+
+    #[test]
+    fn desktop_shortcut_arguments_resolve_only_safe_program_ids() {
+        assert_eq!(
+            windows_launch_id_from_args(&[
+                "packlift".into(),
+                "--launch-windows".into(),
+                "game-123".into(),
+            ])
+            .as_deref(),
+            Some("game-123")
+        );
+        assert_eq!(
+            windows_launch_id_from_args(&[
+                "packlift".into(),
+                "--launch-windows=game_123".into(),
+            ])
+            .as_deref(),
+            Some("game_123")
+        );
+        assert!(windows_launch_id_from_args(&[
+            "packlift".into(),
+            "--launch-windows".into(),
+            "../game".into(),
+        ])
+        .is_none());
+        assert!(!valid_windows_program_id(""));
     }
 }

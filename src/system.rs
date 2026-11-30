@@ -529,8 +529,22 @@ impl Runner {
     }
 
     pub fn available(&self, executable: &str) -> bool {
+        self.available_in_scope(executable, false)
+    }
+
+    /// Checks for a program in the Packlift sandbox instead of on the host.
+    pub fn available_local(&self, executable: &str) -> bool {
+        self.available_in_scope(executable, true)
+    }
+
+    fn available_in_scope(&self, executable: &str, local: bool) -> bool {
+        let cache_key = if local {
+            format!("sandbox:{executable}")
+        } else {
+            executable.to_owned()
+        };
         if let Ok(available) = self.available.lock() {
-            if let Some(result) = available.get(executable) {
+            if let Some(result) = available.get(&cache_key) {
                 return *result;
             }
         }
@@ -543,13 +557,13 @@ impl Runner {
                     "packlift".into(),
                     executable.into(),
                 ],
-                false,
+                local,
                 true,
                 false,
             )
             .is_ok_and(|output| output.status.success());
         if let Ok(mut available) = self.available.lock() {
-            available.insert(executable.to_owned(), result);
+            available.insert(cache_key, result);
         }
         result
     }
