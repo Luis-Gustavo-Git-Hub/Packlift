@@ -514,7 +514,7 @@ fn windows_options_need_flatpak_tools(
 }
 
 fn umu_command_in_flatpak_sandbox(argv: &[String]) -> Option<Vec<String>> {
-    if argv.get(0).map(String::as_str) != Some("flatpak-spawn")
+    if argv.first().map(String::as_str) != Some("flatpak-spawn")
         || argv.get(1).map(String::as_str) != Some("--host")
     {
         return None;
@@ -3283,9 +3283,7 @@ fi"#
                 ));
             }
         }
-        if app["sandbox_only"].as_bool() == Some(true) {
-            self.runner.start_in_sandbox(&command)
-        } else if launch_in_sandbox {
+        if app["sandbox_only"].as_bool() == Some(true) || launch_in_sandbox {
             self.runner.start_in_sandbox(&command)
         } else if !host_access_available() {
             Err(PackliftError::HostAccessRequired)
