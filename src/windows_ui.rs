@@ -323,7 +323,10 @@ pub(super) fn launch_settings(
         .child(&editor_host)
         .build();
 
-    let note = home_label(tr("Configure options directly on this screen."), "dim-label");
+    let note = home_label(
+        tr("Configure options directly on this screen."),
+        "dim-label",
+    );
     note.set_wrap(true);
     note.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     panel.append(&note);
@@ -1582,11 +1585,9 @@ fn track(
         row.set_title_lines(2);
         row.set_subtitle_lines(3);
     }
-    groups.borrow_mut()[group].rows.push((
-        widget,
-        keywords.to_ascii_lowercase(),
-        advanced,
-    ));
+    groups.borrow_mut()[group]
+        .rows
+        .push((widget, keywords.to_ascii_lowercase(), advanced));
 }
 
 fn wrap_widget_labels(widget: &gtk::Widget) {
