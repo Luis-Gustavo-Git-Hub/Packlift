@@ -117,10 +117,7 @@ pub fn windows_options_for_record(record: &Value) -> WindowsOptions {
 
 fn merge_windows_options(existing: &Value, options: &WindowsOptions) -> Value {
     let serialized = serde_json::to_value(options).unwrap_or_else(|_| json!({}));
-    let existing = existing
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let existing = existing.as_object().cloned().unwrap_or_default();
     let mut merged = existing;
     if let Some(groups) = serialized.as_object() {
         for (group_name, serialized_group) in groups {
@@ -610,7 +607,12 @@ impl Installer {
         preferences["windows_options"] = merged;
         write_preferences(&self.data, &preferences)?;
 
-        for app in self.registry.apps()?.into_iter().filter(|app| app["method"] == "wine") {
+        for app in self
+            .registry
+            .apps()?
+            .into_iter()
+            .filter(|app| app["method"] == "wine")
+        {
             let mut updated = app.clone();
             if let Err(error) = self
                 .sync_app_menu_entry(&mut updated)
@@ -6604,10 +6606,9 @@ mod tests {
         installer.save_preferences("wine", "").unwrap();
         assert_eq!(installer.preferences().0, "wine");
         assert_eq!(installer.windows_global_options(), global);
-        let saved: Value = serde_json::from_slice(
-            &fs::read(installer.data.join("preferences.json")).unwrap(),
-        )
-        .unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fs::read(installer.data.join("preferences.json")).unwrap())
+                .unwrap();
         assert_eq!(saved["future_preference"], "keep");
         assert_eq!(
             saved["windows_options"]["future_group"]["future_setting"],

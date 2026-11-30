@@ -8,9 +8,7 @@ use std::{
 use adw::prelude::*;
 use packlift::{
     core::PackliftError,
-    installer::{
-        windows_options_for_record, DllOverride, WindowsLaunchOptions, WindowsOptions,
-    },
+    installer::{windows_options_for_record, DllOverride, WindowsLaunchOptions, WindowsOptions},
 };
 use serde_json::Value;
 
@@ -63,7 +61,9 @@ pub(super) fn default_windows_options_settings(
         .build();
     let row = adw::ActionRow::builder()
         .title(tr("Windows system defaults"))
-        .subtitle(tr("Choose which system options inherited Windows apps use."))
+        .subtitle(tr(
+            "Choose which system options inherited Windows apps use.",
+        ))
         .build();
     let configure = text_button(tr("Configure…"));
     configure.set_valign(gtk::Align::Center);
@@ -145,10 +145,7 @@ fn open_global_options_window(parent: &adw::ApplicationWindow) {
     toolbar.set_content(Some(&scroll));
     dialog.set_content(Some(&toolbar));
 
-    let rows = [
-        mango.downgrade(),
-        game_mode.downgrade(),
-    ];
+    let rows = [mango.downgrade(), game_mode.downgrade()];
     let resetting = Rc::new(Cell::new(false));
     let reset_to_defaults = Rc::new(Cell::new(false));
     save.set_sensitive(false);
@@ -225,15 +222,14 @@ fn open_global_options_window(parent: &adw::ApplicationWindow) {
         let button = save_for_save.clone();
         let status = status_for_save.clone();
         glib::MainContext::default().spawn_local(async move {
-            let result = gio::spawn_blocking(move || {
-                installer()?.save_windows_global_options(&options)
-            })
-            .await
-            .unwrap_or_else(|_| {
-                Err(PackliftError::Message(
-                    tr("The operation ended unexpectedly.").into(),
-                ))
-            });
+            let result =
+                gio::spawn_blocking(move || installer()?.save_windows_global_options(&options))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(PackliftError::Message(
+                            tr("The operation ended unexpectedly.").into(),
+                        ))
+                    });
             match result {
                 Ok(()) => {
                     if let Some(dialog) = dialog.upgrade() {
