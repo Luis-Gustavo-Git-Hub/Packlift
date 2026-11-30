@@ -1228,9 +1228,9 @@ fn library_detail(
         content.append(&library_detail_row(label, value));
     }
 
-    for section in library_permissions_widgets(method, || {
-        flatpak_ui::editor(window, &record).upcast()
-    }) {
+    for section in
+        library_permissions_widgets(method, || flatpak_ui::editor(window, &record).upcast())
+    {
         content.append(&section);
     }
 
