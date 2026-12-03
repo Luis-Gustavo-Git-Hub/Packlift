@@ -1123,25 +1123,18 @@ impl Installer {
             })
             .collect::<Vec<_>>();
         candidates.sort_by_key(|name| {
-            let basename = Path::new(name)
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let (matches_requested, is_vector, path_resolution) =
+                appimage_icon_candidate_priority(name, &icon_name);
             (
-                basename != icon_name
-                    && Path::new(name)
-                        .file_stem()
-                        .and_then(|v| v.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        != icon_name,
-                name.contains('/'),
+                !matches_requested,
+                !is_vector,
+                std::cmp::Reverse(path_resolution),
                 name.clone(),
             )
         });
         candidates.push(".DirIcon".into());
-        for candidate in candidates.into_iter().take(16) {
+        let mut best_icon: Option<((bool, bool, u32), &'static str, Vec<u8>)> = None;
+        for candidate in candidates.into_iter().take(32) {
             let Ok(bytes) = self.runner.capture_bytes(
                 &[
                     "unsquashfs".into(),
@@ -1167,12 +1160,24 @@ impl Installer {
             } else {
                 continue;
             };
+            let priority = (
+                appimage_icon_candidate_priority(&candidate, &icon_name).0,
+                suffix == "svg",
+                appimage_icon_resolution(suffix, &bytes),
+            );
+            if best_icon
+                .as_ref()
+                .is_none_or(|(best_priority, _, _)| priority > *best_priority)
+            {
+                best_icon = Some((priority, suffix, bytes));
+            }
+        }
+        if let Some((_, suffix, bytes)) = best_icon {
             let directory = self.data.join("package-icons");
             fs::create_dir_all(&directory)?;
             let icon = directory.join(format!("{}.{}", package.digest, suffix));
             fs::write(&icon, bytes)?;
             package.icon = Some(icon);
-            break;
         }
         Ok(())
     }
@@ -4615,6 +4620,68 @@ fn wrap_windows_argv(
     wrap_windows_system_command(argv, options, capabilities)
 }
 
+fn appimage_icon_candidate_priority(name: &str, requested_icon: &str) -> (bool, bool, u32) {
+    let path = Path::new(name);
+    let stem = |value: &str| {
+        Path::new(value)
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or(value)
+            .to_ascii_lowercase()
+    };
+    let requested = stem(requested_icon);
+    let candidate_stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let matches_requested = !requested.is_empty() && candidate_stem == requested;
+    let is_vector = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
+    let path_resolution = name
+        .split('/')
+        .filter_map(|part| part.split_once('x'))
+        .filter_map(|(width, height)| {
+            let width = width.parse::<u32>().ok()?;
+            let height = height.parse::<u32>().ok()?;
+            Some(width.min(height))
+        })
+        .max()
+        .unwrap_or_default();
+    (matches_requested, is_vector, path_resolution)
+}
+
+fn appimage_icon_resolution(format: &str, bytes: &[u8]) -> u32 {
+    if format == "svg" {
+        return u32::MAX;
+    }
+    if format == "png" && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 {
+        let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        return width.min(height);
+    }
+    if format == "xpm" {
+        let text = String::from_utf8_lossy(bytes);
+        if let Some((width, height)) = text
+            .lines()
+            .filter_map(|line| line.split_once('"').map(|(_, rest)| rest))
+            .filter_map(|line| line.split_once('"').map(|(header, _)| header))
+            .find_map(|header| {
+                let mut dimensions = header.split_whitespace();
+                Some((
+                    dimensions.next()?.parse::<u32>().ok()?,
+                    dimensions.next()?.parse::<u32>().ok()?,
+                ))
+            })
+        {
+            return width.min(height);
+        }
+    }
+    0
+}
+
 pub fn appimage_offset(path: &Path) -> Result<Option<u64>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(path)?;
@@ -7587,6 +7654,31 @@ mod tests {
         assert!(manager.registry.apps().unwrap()[0]["appimage_update_source"].is_null());
         drop(manager);
         fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn appimage_icons_prefer_exact_names_and_the_highest_available_resolution() {
+        use super::{appimage_icon_candidate_priority, appimage_icon_resolution};
+
+        let requested = "org.example.Editor.png";
+        let low = "usr/share/icons/hicolor/128x128/apps/org.example.Editor.png";
+        let high = "usr/share/icons/hicolor/512x512/apps/org.example.Editor.png";
+        let unrelated = "usr/share/icons/hicolor/1024x1024/apps/other-app.png";
+        assert!(appimage_icon_candidate_priority(high, requested)
+            > appimage_icon_candidate_priority(low, requested));
+        assert!(appimage_icon_candidate_priority(high, requested)
+            > appimage_icon_candidate_priority(unrelated, requested));
+
+        let png_with_size = |size: u32| {
+            let mut png = vec![0; 24];
+            png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            png[16..20].copy_from_slice(&size.to_be_bytes());
+            png[20..24].copy_from_slice(&size.to_be_bytes());
+            png
+        };
+        assert!(appimage_icon_resolution("png", &png_with_size(512))
+            > appimage_icon_resolution("png", &png_with_size(128)));
+        assert_eq!(appimage_icon_resolution("svg", b"<svg></svg>"), u32::MAX);
     }
 
     #[test]
