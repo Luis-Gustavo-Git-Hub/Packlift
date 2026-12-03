@@ -1133,7 +1133,7 @@ impl Installer {
             )
         });
         candidates.push(".DirIcon".into());
-        let mut best_icon: Option<((bool, bool, u32), &'static str, Vec<u8>)> = None;
+        let mut best_icon: Option<AppImageIconCandidate> = None;
         for candidate in candidates.into_iter().take(32) {
             let Ok(bytes) = self.runner.capture_bytes(
                 &[
@@ -1167,16 +1167,20 @@ impl Installer {
             );
             if best_icon
                 .as_ref()
-                .is_none_or(|(best_priority, _, _)| priority > *best_priority)
+                .is_none_or(|best| priority > best.priority)
             {
-                best_icon = Some((priority, suffix, bytes));
+                best_icon = Some(AppImageIconCandidate {
+                    priority,
+                    extension: suffix,
+                    bytes,
+                });
             }
         }
-        if let Some((_, suffix, bytes)) = best_icon {
+        if let Some(best_icon) = best_icon {
             let directory = self.data.join("package-icons");
             fs::create_dir_all(&directory)?;
-            let icon = directory.join(format!("{}.{}", package.digest, suffix));
-            fs::write(&icon, bytes)?;
+            let icon = directory.join(format!("{}.{}", package.digest, best_icon.extension));
+            fs::write(&icon, best_icon.bytes)?;
             package.icon = Some(icon);
         }
         Ok(())
@@ -4618,6 +4622,12 @@ fn wrap_windows_argv(
         }
     }
     wrap_windows_system_command(argv, options, capabilities)
+}
+
+struct AppImageIconCandidate {
+    priority: (bool, bool, u32),
+    extension: &'static str,
+    bytes: Vec<u8>,
 }
 
 fn appimage_icon_candidate_priority(name: &str, requested_icon: &str) -> (bool, bool, u32) {
