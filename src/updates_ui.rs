@@ -1842,20 +1842,13 @@ fn unpack_updated_appimage(
         PackliftError::Message("The updated file is not a supported type 2 AppImage.".into())
     })?;
     let replacement = stage.join("payload");
-    runner.run(
-        &command(&[
-            "unsquashfs",
-            "-no-progress",
-            "-o",
-            &offset.to_string(),
-            "-d",
-            &replacement.to_string_lossy(),
-            &image.to_string_lossy(),
-        ]),
-        true,
-        true,
-        true,
-    )?;
+    let mut arguments = vec!["unsquashfs".to_owned()];
+    arguments.extend(packlift::installer::appimage_extract_arguments(
+        offset,
+        &replacement,
+        image,
+    ));
+    runner.run(&arguments, true, true, true)?;
     let canonical = replacement.canonicalize()?;
     let app_run = replacement.join("AppRun").canonicalize()?;
     if !app_run.starts_with(&canonical) || !app_run.is_file() {

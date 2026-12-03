@@ -2075,15 +2075,9 @@ fi"#
             if let Some(offset) = appimage_offset(&package.path)? {
                 let payload = directory.join("payload");
                 self.runner.run(
-                    &[
-                        "unsquashfs".into(),
-                        "-no-progress".into(),
-                        "-o".into(),
-                        offset.to_string(),
-                        "-d".into(),
-                        payload.to_string_lossy().into_owned(),
-                        image.to_string_lossy().into_owned(),
-                    ],
+                    &std::iter::once("unsquashfs".to_owned())
+                        .chain(appimage_extract_arguments(offset, &payload, &image))
+                        .collect::<Vec<_>>(),
                     true,
                     true,
                     true,
@@ -4679,6 +4673,20 @@ pub fn appimage_offset(path: &Path) -> Result<Option<u64>> {
     }
 }
 
+/// Arguments used to extract a type 2 AppImage payload without trying to
+/// restore privileged SELinux/security attributes into a user's home folder.
+pub fn appimage_extract_arguments(offset: u64, destination: &Path, image: &Path) -> Vec<String> {
+    vec![
+        "-no-progress".into(),
+        "-no-xattrs".into(),
+        "-o".into(),
+        offset.to_string(),
+        "-d".into(),
+        destination.to_string_lossy().into_owned(),
+        image.to_string_lossy().into_owned(),
+    ]
+}
+
 fn pe_icon(path: &Path) -> Result<Option<Vec<u8>>> {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_RESOURCE_BYTES: usize = 32 * 1024 * 1024;
@@ -6561,9 +6569,33 @@ fn copy_menu_icon(source: &Path, directory: &Path, identity: &str) -> Result<Str
     } else if ["png", "svg", "xpm", "webp", "jpg", "jpeg"].contains(&extension.as_str()) {
         (extension.as_str(), bytes)
     } else {
-        return Err(PackliftError::Message(
-            "The discovered icon format is not supported.".into(),
-        ));
+        #[cfg(feature = "gui")]
+        {
+            let png = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(source, 256, 256, true)
+                .and_then(|image| image.save_to_bufferv("png", &[]))
+                .map_err(|_| {
+                    PackliftError::Message(format!(
+                        "The discovered icon format ({}) could not be decoded.",
+                        if extension.is_empty() {
+                            "unknown"
+                        } else {
+                            &extension
+                        }
+                    ))
+                })?;
+            ("png", png)
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            return Err(PackliftError::Message(format!(
+                "The discovered icon format ({}) is not supported.",
+                if extension.is_empty() {
+                    "unknown"
+                } else {
+                    &extension
+                }
+            )));
+        }
     };
     fs::create_dir_all(directory)?;
     let path = directory.join(format!("menu-icon-{identity}.{extension}"));
@@ -8001,6 +8033,62 @@ mod tests {
 
         let png = ico_to_png(&icon).expect("supported BMP icon should convert");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn converts_unrecognized_linux_icon_extensions_to_png() {
+        use super::{copy_menu_icon, fs};
+        use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+
+        let root = std::env::temp_dir().join(format!(
+            "packlift-icon-conversion-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("totk.bmp");
+        Pixbuf::new(Colorspace::Rgb, false, 8, 2, 2)
+            .unwrap()
+            .savev(&source, "bmp", &[], &[])
+            .unwrap();
+
+        let copied = copy_menu_icon(&source, &root.join("export"), "totk").unwrap();
+        let copied = std::path::Path::new(&copied);
+        assert_eq!(
+            copied.extension().and_then(|extension| extension.to_str()),
+            Some("png")
+        );
+        assert!(fs::read(copied).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn appimage_extraction_skips_privileged_extended_attributes() {
+        use super::appimage_extract_arguments;
+        use std::path::Path;
+
+        let args = appimage_extract_arguments(
+            944_632,
+            Path::new("/tmp/payload"),
+            Path::new("/tmp/program.AppImage"),
+        );
+        assert_eq!(args[0], "-no-progress");
+        assert_eq!(args[1], "-no-xattrs");
+        assert_eq!(
+            &args[2..],
+            [
+                "-o",
+                "944632",
+                "-d",
+                "/tmp/payload",
+                "/tmp/program.AppImage"
+            ]
+        );
     }
 
     #[test]
