@@ -152,9 +152,20 @@ pub fn install_updates(
         } else {
             "Updating system Flatpaks"
         };
+        runner.write(&flatpak_update_items_log(&group.refs));
         runner.write(&format!("{stage} ({})", group.origin));
         runner.run(args, false, true, true).map(|_| ())
     })
+}
+
+fn flatpak_update_items_log(refs: &[String]) -> String {
+    format!(
+        "Flatpaks being updated: {}",
+        refs.iter()
+            .map(|reference| ref_without_kind(reference))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 fn install_update_groups(
@@ -518,6 +529,18 @@ mod tests {
         assert_eq!(
             updates.groups[1].refs,
             ["runtime/org.example.System/x86_64/24.08"]
+        );
+    }
+
+    #[test]
+    fn update_operation_log_lists_every_flatpak_without_repeating_ref_kind() {
+        let refs = vec![
+            "app/org.example.Editor/x86_64/stable".to_owned(),
+            "runtime/org.example.Platform/x86_64/stable".to_owned(),
+        ];
+        assert_eq!(
+            flatpak_update_items_log(&refs),
+            "Flatpaks being updated: org.example.Editor/x86_64/stable, org.example.Platform/x86_64/stable"
         );
     }
 

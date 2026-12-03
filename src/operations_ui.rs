@@ -2,13 +2,13 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, LazyLock, Mutex,
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use adw::prelude::*;
@@ -30,6 +30,9 @@ struct Operation {
     phase: Phase,
     progress: Progress,
     error: String,
+    flatpak_items: String,
+    finished_at: Option<i64>,
+    is_update: bool,
     cancellation: Arc<AtomicBool>,
 }
 
@@ -55,9 +58,139 @@ thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static PENDING: RefCell<VecDeque<Pending>> = const { RefCell::new(VecDeque::new()) };
     static HISTORY: RefCell<Vec<Operation>> = const { RefCell::new(Vec::new()) };
+    static HISTORY_LOADED: Cell<bool> = const { Cell::new(false) };
     static LISTENERS: RefCell<Vec<(glib::WeakRef<gtk::Widget>, Rc<Changed>)>> = const { RefCell::new(Vec::new()) };
     static BACKGROUND_SYSTEM_PROGRESS: Cell<Option<Progress>> = const { Cell::new(None) };
     static BACKGROUND_WATCH_STARTED: Cell<bool> = const { Cell::new(false) };
+}
+
+const MAX_PERSISTED_UPDATE_HISTORY: usize = 100;
+
+fn is_update_title(title: &str) -> bool {
+    [
+        tr("Updating system"),
+        tr("Updating Flatpaks"),
+        tr("Updating AppImages"),
+        tr("Automatic system updates"),
+        tr("Automatic Flatpak updates"),
+        tr("Automatic AppImage updates"),
+    ]
+    .contains(&title)
+}
+
+fn operation_history_path() -> PathBuf {
+    packlift_data_dir().join("operations-history.json")
+}
+
+fn phase_from_history(value: &str) -> Option<Phase> {
+    match value {
+        "completed" => Some(Phase::Done),
+        "failed" => Some(Phase::Failed),
+        "canceled" => Some(Phase::Canceled),
+        _ => None,
+    }
+}
+
+fn load_update_history_at(path: &Path) -> Vec<Operation> {
+    let persisted = fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| serde_json::from_str::<Vec<serde_json::Value>>(&contents).ok())
+        .unwrap_or_default();
+    persisted
+        .into_iter()
+        .rev()
+        .filter_map(|entry| {
+            Some(Operation {
+                id: 0,
+                title: entry["title"].as_str()?.to_owned(),
+                phase: phase_from_history(entry["phase"].as_str()?)?,
+                progress: Progress::PREPARING,
+                error: entry["error"].as_str().unwrap_or_default().to_owned(),
+                flatpak_items: entry["flatpak_items"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                finished_at: entry["finished_at"].as_i64(),
+                is_update: entry["update"]
+                    .as_bool()
+                    .unwrap_or_else(|| entry["title"].as_str().is_some_and(is_update_title)),
+                cancellation: Arc::new(AtomicBool::new(false)),
+            })
+        })
+        .collect()
+}
+
+fn ensure_history_loaded() {
+    if HISTORY_LOADED.with(Cell::get) {
+        return;
+    }
+    let mut loaded = load_update_history_at(&operation_history_path());
+    HISTORY.with_borrow_mut(|history| {
+        let first_id = history.iter().map(|entry| entry.id).max().unwrap_or(0) + 1;
+        for (index, entry) in loaded.iter_mut().enumerate() {
+            entry.id = first_id + index as u64;
+        }
+        history.extend(loaded.iter().map(|entry| Operation {
+            id: entry.id,
+            title: entry.title.clone(),
+            phase: entry.phase,
+            progress: entry.progress,
+            error: entry.error.clone(),
+            flatpak_items: entry.flatpak_items.clone(),
+            finished_at: entry.finished_at,
+            is_update: entry.is_update,
+            cancellation: Arc::new(AtomicBool::new(false)),
+        }));
+    });
+    if let Some(next) = loaded.iter().map(|entry| entry.id + 1).max() {
+        NEXT.with(|next_id| next_id.set(next_id.get().max(next)));
+    }
+    HISTORY_LOADED.with(|loaded| loaded.set(true));
+}
+
+fn persist_update_history_at(path: &Path, operations: &[Operation]) -> std::io::Result<()> {
+    let entries = operations
+        .iter()
+        .filter(|entry| {
+            entry.is_update && matches!(entry.phase, Phase::Done | Phase::Failed | Phase::Canceled)
+        })
+        .rev()
+        .take(MAX_PERSISTED_UPDATE_HISTORY)
+        .map(|entry| {
+            serde_json::json!({
+                "title": entry.title,
+                "phase": match entry.phase {
+                    Phase::Done => "completed",
+                    Phase::Failed => "failed",
+                    Phase::Canceled => "canceled",
+                    Phase::Queued | Phase::Running => unreachable!(),
+                },
+                "error": entry.error,
+                "flatpak_items": entry.flatpak_items,
+                "finished_at": entry.finished_at,
+                "update": entry.is_update,
+            })
+        })
+        .collect::<Vec<_>>();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    let contents = serde_json::to_vec_pretty(&entries).map_err(std::io::Error::other)?;
+    fs::write(&temporary, contents)?;
+    fs::rename(temporary, path)
+}
+
+fn persist_update_history() {
+    let _ = HISTORY
+        .with_borrow(|history| persist_update_history_at(&operation_history_path(), history));
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
+        .unwrap_or_default()
 }
 
 pub(super) fn publish_background_system_update<T>(
@@ -151,11 +284,17 @@ fn notify() {
 }
 
 fn phase(id: u64, action: impl FnOnce(&mut Operation)) {
-    HISTORY.with_borrow_mut(|history| {
+    let should_persist = HISTORY.with_borrow_mut(|history| {
         if let Some(entry) = history.iter_mut().find(|entry| entry.id == id) {
             action(entry);
+            entry.is_update && matches!(entry.phase, Phase::Done | Phase::Failed | Phase::Canceled)
+        } else {
+            false
         }
     });
+    if should_persist {
+        persist_update_history();
+    }
     notify();
 }
 
@@ -166,6 +305,7 @@ pub(super) fn submit(
     completed: impl FnOnce(Result<Option<serde_json::Value>>) + 'static,
     released: impl FnOnce() + 'static,
 ) -> u64 {
+    ensure_history_loaded();
     let id = NEXT.with(|next| {
         let id = next.get();
         next.set(id + 1);
@@ -175,6 +315,7 @@ pub(super) fn submit(
     HISTORY.with_borrow_mut(|history| {
         history.retain(|entry| {
             entry.id.saturating_add(30) >= id
+                || entry.is_update
                 || matches!(entry.phase, Phase::Queued | Phase::Running)
         });
         history.push(Operation {
@@ -183,6 +324,9 @@ pub(super) fn submit(
             phase: Phase::Queued,
             progress: Progress::PREPARING,
             error: String::new(),
+            flatpak_items: String::new(),
+            finished_at: None,
+            is_update: is_update_title(title),
             cancellation: Arc::new(AtomicBool::new(false)),
         });
     });
@@ -232,25 +376,39 @@ fn start_next() {
     let worker = gio::spawn_blocking(move || {
         with_cancellation_token(cancellation, || {
             task(Arc::new(move |line| {
+                if let Some(items) = flatpak_update_items(line) {
+                    let _ = sender.send(OperationEvent::FlatpakItems(items));
+                }
                 let progress = progress_tracker
                     .lock()
                     .ok()
                     .and_then(|mut tracker| describe_progress_with_tracker(line, &mut tracker));
                 if let Some(progress) = progress {
-                    let _ = sender.send(progress);
+                    let _ = sender.send(OperationEvent::Progress(progress));
                 }
             }))
         })
     });
     let timer = glib::timeout_add_local(Duration::from_millis(160), move || {
-        if let Some(progress) = receiver.try_iter().last() {
+        for event in receiver.try_iter() {
             let changed = HISTORY.with_borrow(|history| {
                 history
                     .iter()
-                    .any(|entry| entry.id == id && entry.progress != progress)
+                    .find(|entry| entry.id == id)
+                    .is_some_and(|entry| match &event {
+                        OperationEvent::Progress(progress) => entry.progress != *progress,
+                        OperationEvent::FlatpakItems(items) => {
+                            merge_flatpak_items(&entry.flatpak_items, items) != entry.flatpak_items
+                        }
+                    })
             });
             if changed {
-                phase(id, |entry| entry.progress = progress);
+                phase(id, |entry| match event {
+                    OperationEvent::Progress(progress) => entry.progress = progress,
+                    OperationEvent::FlatpakItems(items) => {
+                        entry.flatpak_items = merge_flatpak_items(&entry.flatpak_items, &items)
+                    }
+                });
             }
         }
         glib::ControlFlow::Continue
@@ -265,6 +423,7 @@ fn start_next() {
         phase(id, |entry| match &result {
             Ok(_) => {
                 entry.phase = Phase::Done;
+                entry.finished_at = Some(now_epoch());
             }
             Err(error) => {
                 entry.phase = if error.to_string() == "Operation canceled." {
@@ -273,6 +432,7 @@ fn start_next() {
                     Phase::Failed
                 };
                 entry.error = error.to_string();
+                entry.finished_at = Some(now_epoch());
             }
         });
         completed(result);
@@ -280,6 +440,11 @@ fn start_next() {
         ACTIVE.with(|active| active.set(false));
         start_next();
     });
+}
+
+enum OperationEvent {
+    Progress(Progress),
+    FlatpakItems(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,6 +619,27 @@ fn describe_progress(line: &str) -> Option<Progress> {
         }
     }
     None
+}
+
+fn flatpak_update_items(line: &str) -> Option<String> {
+    line.strip_prefix("Flatpaks being updated: ")
+        .map(str::trim)
+        .filter(|items| !items.is_empty())
+        .map(str::to_owned)
+}
+
+fn merge_flatpak_items(existing: &str, next: &str) -> String {
+    let mut items = existing
+        .split(", ")
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    for item in next.split(", ").filter(|item| !item.is_empty()) {
+        if !items.iter().any(|existing| existing == item) {
+            items.push(item.to_owned());
+        }
+    }
+    items.join(", ")
 }
 
 #[derive(Default)]
@@ -691,6 +877,7 @@ pub(super) fn cancel_queued(title: &str) {
 }
 
 pub(super) fn panel() -> gtk::Box {
+    ensure_history_loaded();
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
     let background = gtk::Box::new(gtk::Orientation::Vertical, 8);
     background.add_css_class("packlift-update-section");
@@ -712,7 +899,7 @@ pub(super) fn panel() -> gtk::Box {
         if let Some(background) = background.upgrade() {
             background.set_visible(progress.is_some());
             if let Some(progress) = progress {
-                background_card.update(progress);
+                background_card.update(progress, "");
             }
         }
         HISTORY.with_borrow(|history| {
@@ -726,7 +913,7 @@ pub(super) fn panel() -> gtk::Box {
             let entries = active.chain(recent).collect::<Vec<_>>();
             let next = entries
                 .iter()
-                .map(|entry| (entry.id, entry.phase))
+                .map(|entry| (entry.id, entry.phase, entry.flatpak_items.clone()))
                 .collect::<Vec<_>>();
             if layout.as_ref() != Some(&next) {
                 running = rebuild(&list, &entries);
@@ -737,7 +924,7 @@ pub(super) fn panel() -> gtk::Box {
                 &running,
                 entries.iter().find(|entry| entry.phase == Phase::Running),
             ) {
-                widgets.update(entry.progress);
+                widgets.update(entry.progress, &entry.flatpak_items);
             }
         });
     };
@@ -768,7 +955,7 @@ pub(super) fn track(slot: &gtk::Box, id: u64, title: &str) {
                 Phase::Running => entry.progress,
                 _ => return,
             };
-            card.update(progress);
+            card.update(progress, &entry.flatpak_items);
         });
     };
     refresh();
@@ -780,6 +967,7 @@ struct RunningCard {
     explanation: gtk::Label,
     spinner: gtk::Spinner,
     measurement: gtk::Label,
+    flatpak_items: gtk::Label,
     bar: gtk::ProgressBar,
 }
 
@@ -794,6 +982,12 @@ impl RunningCard {
         card.append(&row);
         let explanation = home_label("", "dim-label");
         card.append(&explanation);
+        let flatpak_items = home_label("", "dim-label");
+        flatpak_items.set_wrap(true);
+        flatpak_items.set_xalign(0.0);
+        flatpak_items.set_selectable(true);
+        flatpak_items.set_visible(false);
+        card.append(&flatpak_items);
         let measurement = home_label("", "caption");
         measurement.add_css_class("dim-label");
         card.append(&measurement);
@@ -805,13 +999,21 @@ impl RunningCard {
             explanation,
             spinner,
             measurement,
+            flatpak_items,
             bar,
         }
     }
 
-    fn update(&self, progress: Progress) {
+    fn update(&self, progress: Progress, apps: &str) {
         self.stage.set_text(tr(progress.stage));
         self.explanation.set_text(tr(progress.explanation));
+        if apps.is_empty() {
+            self.flatpak_items.set_visible(false);
+        } else {
+            self.flatpak_items
+                .set_text(&tr("Flatpaks: {apps}").replace("{apps}", apps));
+            self.flatpak_items.set_visible(true);
+        }
         let mut details = Vec::new();
         if let Some((current, total)) = progress.item {
             let label = if progress.stage == "Downloading system update" {
@@ -886,10 +1088,20 @@ fn rebuild(list: &gtk::Box, entries: &[&Operation]) -> Option<RunningCard> {
                 button.connect_clicked(move |_| cancel(id));
                 card.append(&button);
             }
-            Phase::Done => card.append(&home_label(tr("Completed"), "dim-label")),
-            Phase::Canceled => card.append(&home_label(tr("Canceled"), "dim-label")),
+            Phase::Done => {
+                card.append(&home_label(tr("Completed"), "dim-label"));
+                append_finished_at(&card, entry);
+                append_flatpak_items(&card, entry);
+            }
+            Phase::Canceled => {
+                card.append(&home_label(tr("Canceled"), "dim-label"));
+                append_finished_at(&card, entry);
+                append_flatpak_items(&card, entry);
+            }
             Phase::Failed => {
                 card.append(&home_label(tr("Failed"), "error"));
+                append_finished_at(&card, entry);
+                append_flatpak_items(&card, entry);
                 let details = gtk::Expander::new(Some(tr("Details")));
                 let message = home_label(&entry.error, "error");
                 message.set_selectable(true);
@@ -900,6 +1112,34 @@ fn rebuild(list: &gtk::Box, entries: &[&Operation]) -> Option<RunningCard> {
         list.append(&card);
     }
     running
+}
+
+fn append_flatpak_items(card: &gtk::Box, entry: &Operation) {
+    if entry.flatpak_items.is_empty() {
+        return;
+    }
+    let apps = home_label(
+        &tr("Flatpaks: {apps}").replace("{apps}", &entry.flatpak_items),
+        "dim-label",
+    );
+    apps.set_wrap(true);
+    apps.set_xalign(0.0);
+    apps.set_selectable(true);
+    card.append(&apps);
+}
+
+fn append_finished_at(card: &gtk::Box, entry: &Operation) {
+    let Some(timestamp) = entry.finished_at else {
+        return;
+    };
+    let time = glib::DateTime::from_unix_local(timestamp)
+        .ok()
+        .and_then(|date| date.format("%x %H:%M").ok())
+        .map_or_else(|| timestamp.to_string(), |date| date.to_string());
+    card.append(&home_label(
+        &tr("Finished: {time}").replace("{time}", &time),
+        "caption",
+    ));
 }
 
 fn operation_title_label(title: &str) -> gtk::Label {
@@ -1029,6 +1269,63 @@ mod tests {
     }
 
     #[test]
+    fn flatpak_update_logs_are_parsed_into_the_operation_app_list() {
+        assert_eq!(
+            flatpak_update_items("Flatpaks being updated: org.example.Editor, org.example.Player"),
+            Some("org.example.Editor, org.example.Player".to_owned())
+        );
+        assert_eq!(flatpak_update_items("Flatpaks being updated: "), None);
+        assert_eq!(flatpak_update_items("Updating 1/2…"), None);
+        assert_eq!(
+            merge_flatpak_items(
+                "org.example.Editor",
+                "org.example.Platform, org.example.Editor"
+            ),
+            "org.example.Editor, org.example.Platform"
+        );
+    }
+
+    #[test]
+    fn update_history_is_persisted_with_status_timestamp_and_flatpak_names() {
+        let folder = std::env::temp_dir().join(format!(
+            "packlift-operation-history-{}-{}",
+            std::process::id(),
+            now_epoch()
+        ));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("history.json");
+        let operations = [Operation {
+            id: 1,
+            title: tr("Updating Flatpaks").to_owned(),
+            phase: Phase::Done,
+            progress: Progress::PREPARING,
+            error: String::new(),
+            flatpak_items: "org.example.Editor, org.example.Player".into(),
+            finished_at: Some(1_800_000_000),
+            is_update: true,
+            cancellation: Arc::new(AtomicBool::new(false)),
+        }];
+        persist_update_history_at(&path, &operations).unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored[0]["phase"], "completed");
+        assert_eq!(stored[0]["finished_at"], 1_800_000_000_i64);
+        assert_eq!(
+            stored[0]["flatpak_items"],
+            "org.example.Editor, org.example.Player"
+        );
+        let restored = load_update_history_at(&path);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].title, tr("Updating Flatpaks"));
+        assert_eq!(restored[0].phase, Phase::Done);
+        assert_eq!(
+            restored[0].flatpak_items,
+            "org.example.Editor, org.example.Player"
+        );
+        assert_eq!(restored[0].finished_at, Some(1_800_000_000));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn running_card_shows_download_size_in_gigabytes() {
         crate::with_gtk_test(|| {
             let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -1036,7 +1333,7 @@ mod tests {
             let mut progress =
                 system_progress("Receiving delta parts: 5/10 8 MB/s 1.2 GB/2.4 GB").unwrap();
             progress.item = Some((1, 1));
-            running.update(progress);
+            running.update(progress, "");
 
             assert_eq!(running.stage.text(), tr("Downloading system update"));
             assert!(running.measurement.is_visible());

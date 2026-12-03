@@ -644,6 +644,10 @@ fn format_flatpak_status(result: &Available) -> String {
     }
 }
 
+fn should_show_update_button(source: Source, available: bool, reboot_required: bool) -> bool {
+    available || (source == Source::System && reboot_required)
+}
+
 fn system_updater(runner: &Runner) -> Option<SystemUpdater> {
     let rpm_ostree = runner.available("rpm-ostree");
     if rpm_ostree
@@ -2130,8 +2134,11 @@ impl Section {
                 self.details.set_text(&lines.join("\n"));
                 self.details
                     .set_visible(!lines.is_empty() && matches!(self.source, Source::AppImages));
-                self.update
-                    .set_visible(result.available || self.source == Source::System);
+                self.update.set_visible(should_show_update_button(
+                    self.source,
+                    result.available,
+                    result.reboot_required,
+                ));
                 if self.source == Source::System {
                     self.update.set_label(if result.reboot_required {
                         tr("Reboot")
@@ -2172,7 +2179,7 @@ impl Section {
         }
         let source = self.source;
         let backend = self.backend.borrow().clone();
-        if backend.is_none() && source != Source::System {
+        if backend.is_none() {
             return;
         }
         if self.busy.replace(true) {
@@ -2186,9 +2193,7 @@ impl Section {
             app,
             title,
             move |log| {
-                if source == Source::System {
-                    update_system(log, false).map(|updated| Some(serde_json::json!(updated)))
-                } else if let Some(backend) = backend {
+                if let Some(backend) = backend {
                     apply(&backend, log).map(|_| None)
                 } else {
                     Ok(None)
@@ -2653,7 +2658,7 @@ mod flatpak_update_tests {
     }
 
     #[test]
-    fn system_update_button_is_available_even_if_the_last_check_found_nothing() {
+    fn system_update_button_is_hidden_when_the_last_check_found_nothing() {
         crate::with_gtk_test(|| {
             let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let window = adw::ApplicationWindow::builder().build();
@@ -2671,11 +2676,18 @@ mod flatpak_update_tests {
                 }),
                 "Checked",
             );
-            assert_eq!(section.update.label().as_deref(), Some(tr("Update system")));
-            assert!(section.update.is_visible());
-            assert!(section.update.is_sensitive());
+            assert!(!section.update.is_visible());
             assert_eq!(section.status.text(), tr("System is up to date."));
         });
+    }
+
+    #[test]
+    fn update_button_is_shown_only_for_available_updates_or_a_required_reboot() {
+        assert!(!should_show_update_button(Source::System, false, false));
+        assert!(should_show_update_button(Source::System, true, false));
+        assert!(should_show_update_button(Source::System, false, true));
+        assert!(!should_show_update_button(Source::Flatpaks, false, true));
+        assert!(!should_show_update_button(Source::AppImages, false, false));
     }
 
     #[test]
