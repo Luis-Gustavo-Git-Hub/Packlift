@@ -7664,10 +7664,14 @@ mod tests {
         let low = "usr/share/icons/hicolor/128x128/apps/org.example.Editor.png";
         let high = "usr/share/icons/hicolor/512x512/apps/org.example.Editor.png";
         let unrelated = "usr/share/icons/hicolor/1024x1024/apps/other-app.png";
-        assert!(appimage_icon_candidate_priority(high, requested)
-            > appimage_icon_candidate_priority(low, requested));
-        assert!(appimage_icon_candidate_priority(high, requested)
-            > appimage_icon_candidate_priority(unrelated, requested));
+        assert!(
+            appimage_icon_candidate_priority(high, requested)
+                > appimage_icon_candidate_priority(low, requested)
+        );
+        assert!(
+            appimage_icon_candidate_priority(high, requested)
+                > appimage_icon_candidate_priority(unrelated, requested)
+        );
 
         let png_with_size = |size: u32| {
             let mut png = vec![0; 24];
@@ -7676,8 +7680,10 @@ mod tests {
             png[20..24].copy_from_slice(&size.to_be_bytes());
             png
         };
-        assert!(appimage_icon_resolution("png", &png_with_size(512))
-            > appimage_icon_resolution("png", &png_with_size(128)));
+        assert!(
+            appimage_icon_resolution("png", &png_with_size(512))
+                > appimage_icon_resolution("png", &png_with_size(128))
+        );
         assert_eq!(appimage_icon_resolution("svg", b"<svg></svg>"), u32::MAX);
     }
 
