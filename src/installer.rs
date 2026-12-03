@@ -2504,9 +2504,8 @@ fi"#
         };
         for record in apps {
             let appimage = is_host_appimage(&record);
-            let local_linux_app = record["method"] == "local"
-                && record["sandbox_only"] != true
-                && !appimage;
+            let local_linux_app =
+                record["method"] == "local" && record["sandbox_only"] != true && !appimage;
             if record["method"] != "wine" && !appimage && !local_linux_app {
                 continue;
             }
@@ -2543,7 +2542,9 @@ fi"#
         let directory = app["directory"]
             .as_str()
             .map(PathBuf::from)
-            .ok_or_else(|| PackliftError::Message("AppImage installation path is missing.".into()))?;
+            .ok_or_else(|| {
+                PackliftError::Message("AppImage installation path is missing.".into())
+            })?;
         let mut package = Package {
             path: directory.join("program.AppImage"),
             kind: "appimage".into(),
@@ -4221,8 +4222,7 @@ fn appimage_icon_needs_refresh(record: &Value) -> bool {
         && record["directory"]
             .as_str()
             .is_some_and(|directory| Path::new(directory).join("program.AppImage").is_file())
-        && record["appimage_icon_quality_version"].as_u64()
-            != Some(APPIMAGE_ICON_QUALITY_VERSION)
+        && record["appimage_icon_quality_version"].as_u64() != Some(APPIMAGE_ICON_QUALITY_VERSION)
 }
 
 fn wine_window_id(path: &Path) -> String {
@@ -7763,8 +7763,7 @@ mod tests {
             "directory": directory
         });
         assert!(appimage_icon_needs_refresh(&record));
-        record["appimage_icon_quality_version"] =
-            serde_json::json!(APPIMAGE_ICON_QUALITY_VERSION);
+        record["appimage_icon_quality_version"] = serde_json::json!(APPIMAGE_ICON_QUALITY_VERSION);
         assert!(!appimage_icon_needs_refresh(&record));
         fs::remove_dir_all(directory).unwrap();
     }
