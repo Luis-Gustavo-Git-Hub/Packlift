@@ -21,6 +21,7 @@ use crate::{
 
 const FLATPAK_WINE: &str = "org.winehq.Wine//wow64-25.08";
 const DEFAULT_PROTON: &str = "GE-Proton";
+const APPIMAGE_ICON_QUALITY_VERSION: u64 = 1;
 type RpmHeaderIndex = HashMap<u32, (u32, u32, u32)>;
 type SystemLauncher = (String, Vec<String>, String, bool, String);
 
@@ -2201,6 +2202,7 @@ fi"#
             "exports":[{"desktop":export,"name":package.name,"icon":icon,"argv":argv,"terminal":terminal}]});
         if package.kind == "appimage" {
             app["managed_appimage"] = json!(true);
+            app["appimage_icon_quality_version"] = json!(APPIMAGE_ICON_QUALITY_VERSION);
         }
         if !sandbox_only {
             if package.kind == "appimage" {
@@ -2501,14 +2503,18 @@ fi"#
             return;
         };
         for record in apps {
+            let appimage = is_host_appimage(&record);
             let local_linux_app = record["method"] == "local"
                 && record["sandbox_only"] != true
-                && !is_host_appimage(&record);
-            if record["method"] != "wine" && !is_host_appimage(&record) && !local_linux_app {
+                && !appimage;
+            if record["method"] != "wine" && !appimage && !local_linux_app {
                 continue;
             }
             let mut updated = record.clone();
-            let result = if local_linux_app {
+            let result = if appimage && appimage_icon_needs_refresh(&record) {
+                self.refresh_appimage_icon(&mut updated)
+                    .and_then(|()| self.sync_app_menu_entry(&mut updated))
+            } else if local_linux_app {
                 self.refresh_local_linux_icon(&mut updated)
                     .and_then(|()| self.sync_app_menu_entry(&mut updated))
             } else {
@@ -2527,6 +2533,36 @@ fi"#
                 ));
             }
         }
+    }
+
+    fn refresh_appimage_icon(&self, app: &mut Value) -> Result<()> {
+        let identifier = app["id"]
+            .as_str()
+            .ok_or_else(|| PackliftError::Message("Invalid AppImage identifier.".into()))?
+            .to_owned();
+        let directory = app["directory"]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or_else(|| PackliftError::Message("AppImage installation path is missing.".into()))?;
+        let mut package = Package {
+            path: directory.join("program.AppImage"),
+            kind: "appimage".into(),
+            name: app["name"].as_str().unwrap_or_default().to_owned(),
+            digest: app["digest"].as_str().unwrap_or_default().to_owned(),
+            ..Package::default()
+        };
+        self.inspect_appimage(&mut package)?;
+        if let Some(source) = package.icon {
+            let icon = copy_menu_icon(&source, &directory, &identifier)?;
+            if let Some(entry) = app["exports"]
+                .as_array_mut()
+                .and_then(|entries| entries.first_mut())
+            {
+                entry["icon"] = json!(icon);
+            }
+        }
+        app["appimage_icon_quality_version"] = json!(APPIMAGE_ICON_QUALITY_VERSION);
+        Ok(())
     }
 
     pub fn repair_local_menu_shortcut(&self, id: &str) -> Result<Value> {
@@ -4178,6 +4214,15 @@ fn is_host_appimage(record: &Value) -> bool {
             || record["directory"]
                 .as_str()
                 .is_some_and(|directory| Path::new(directory).join("program.AppImage").is_file()))
+}
+
+fn appimage_icon_needs_refresh(record: &Value) -> bool {
+    is_host_appimage(record)
+        && record["directory"]
+            .as_str()
+            .is_some_and(|directory| Path::new(directory).join("program.AppImage").is_file())
+        && record["appimage_icon_quality_version"].as_u64()
+            != Some(APPIMAGE_ICON_QUALITY_VERSION)
 }
 
 fn wine_window_id(path: &Path) -> String {
@@ -7695,6 +7740,33 @@ mod tests {
                 > appimage_icon_resolution("png", &png_with_size(128))
         );
         assert_eq!(appimage_icon_resolution("svg", b"<svg></svg>"), u32::MAX);
+    }
+
+    #[test]
+    fn existing_appimage_icons_are_refreshed_once() {
+        use super::{appimage_icon_needs_refresh, APPIMAGE_ICON_QUALITY_VERSION};
+        use std::fs;
+
+        let directory = std::env::temp_dir().join(format!(
+            "packlift-appimage-icon-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("program.AppImage"), b"AppImage fixture").unwrap();
+        let mut record = serde_json::json!({
+            "method": "local",
+            "managed_appimage": true,
+            "directory": directory
+        });
+        assert!(appimage_icon_needs_refresh(&record));
+        record["appimage_icon_quality_version"] =
+            serde_json::json!(APPIMAGE_ICON_QUALITY_VERSION);
+        assert!(!appimage_icon_needs_refresh(&record));
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
