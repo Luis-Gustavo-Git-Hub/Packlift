@@ -36,7 +36,7 @@ struct Operation {
     cancellation: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Queued,
     Running,
