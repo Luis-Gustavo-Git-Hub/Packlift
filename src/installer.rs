@@ -8053,7 +8053,7 @@ mod tests {
         let source = root.join("totk.bmp");
         Pixbuf::new(Colorspace::Rgb, false, 8, 2, 2)
             .unwrap()
-            .savev(&source, "bmp", &[], &[])
+            .savev(&source, "bmp", &[])
             .unwrap();
 
         let copied = copy_menu_icon(&source, &root.join("export"), "totk").unwrap();
