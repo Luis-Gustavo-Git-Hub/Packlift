@@ -2665,6 +2665,123 @@ fn flatpak_icon(record: &Value, size: i32) -> Option<gtk::gdk::Paintable> {
     })
 }
 
+fn flatpak_app_icon(reference: &str, size: i32) -> Option<gtk::gdk::Paintable> {
+    let (id, arch, branch) = flatpak_reference_parts(reference)?;
+    let target = match (arch, branch) {
+        (Some(arch), Some(branch)) => format!("app/{id}/{arch}/{branch}"),
+        _ => String::new(),
+    };
+    flatpak_icon(
+        &serde_json::json!({
+            "flatpak_app_id": id,
+            "flatpak_scope": "user",
+            "target": target,
+        }),
+        size,
+    )
+}
+
+fn flatpak_app_name(reference: &str) -> String {
+    let Some((id, _, _)) = flatpak_reference_parts(reference) else {
+        return reference.to_owned();
+    };
+    let user_flatpak = std::env::var_os("FLATPAK_USER_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| packlift::system::data_home().join("flatpak"));
+    let system_flatpak = std::env::var_os("FLATPAK_SYSTEM_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/var/lib/flatpak".into());
+    for installation in [&user_flatpak, &system_flatpak] {
+        if let Some(name) = flatpak_app_name_from_installation(reference, installation) {
+            return name;
+        }
+    }
+    humanize_flatpak_id(id)
+}
+
+fn flatpak_reference_parts(reference: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
+    let reference = reference
+        .strip_prefix("app/")
+        .or_else(|| reference.strip_prefix("runtime/"))
+        .unwrap_or(reference);
+    let mut parts = reference.split('/');
+    let id = parts.next()?;
+    if !valid_flatpak_icon_component(id) {
+        return None;
+    }
+    let arch = parts.next();
+    let branch = parts.next();
+    if parts.next().is_some()
+        || arch.is_some_and(|part| !valid_flatpak_icon_component(part))
+        || branch.is_some_and(|part| !valid_flatpak_icon_component(part))
+        || arch.is_some() != branch.is_some()
+    {
+        return None;
+    }
+    Some((id, arch, branch))
+}
+
+fn flatpak_app_name_from_installation(reference: &str, installation: &Path) -> Option<String> {
+    let (id, arch, branch) = flatpak_reference_parts(reference)?;
+    let app = installation.join("app").join(id);
+    let deployment = match (arch, branch) {
+        (Some(arch), Some(branch)) => app.join(arch).join(branch).join("active"),
+        _ => app.join("current/active"),
+    };
+    let mut desktop_roots = Vec::new();
+    if deployment.is_dir() {
+        desktop_roots.push(deployment.join("export/share/applications"));
+        desktop_roots.push(deployment.join("files/share/applications"));
+    }
+    desktop_roots.push(installation.join("exports/share/applications"));
+    let mut desktop_ids = deployment_desktop_ids(&deployment, id);
+    desktop_ids.push(format!("{id}.desktop"));
+    for desktop_id in desktop_ids {
+        if !desktop_id.ends_with(".desktop") || desktop_id.contains(['/', '\\']) {
+            continue;
+        }
+        for root in &desktop_roots {
+            if let Some(name) = desktop_display_name(&root.join(&desktop_id)) {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn desktop_display_name(path: &Path) -> Option<String> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let mut in_desktop_entry = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+        } else if in_desktop_entry {
+            if let Some((key, value)) = line.split_once('=') {
+                let value = value.trim();
+                if key.trim() == "Name" && !value.is_empty() {
+                    return Some(value.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn humanize_flatpak_id(id: &str) -> String {
+    let short = id.rsplit('.').next().unwrap_or(id).replace(['-', '_'], " ");
+    let mut name = String::new();
+    let mut previous_lowercase = false;
+    for character in short.chars() {
+        if character.is_ascii_uppercase() && previous_lowercase {
+            name.push(' ');
+        }
+        previous_lowercase = character.is_ascii_lowercase() || character.is_ascii_digit();
+        name.push(character);
+    }
+    name
+}
+
 fn installed_flatpak_icon(
     record: &Value,
     id: &str,
@@ -2862,6 +2979,38 @@ fn flatpak_icons_are_resolved_from_exported_theme_paths() {
     assert_eq!(
         find_flatpak_icon("editor-logo.svg", std::slice::from_ref(&root)),
         Some(explicit_extension)
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn flatpak_operation_name_comes_from_the_installed_desktop_entry() {
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!(
+        "packlift-flatpak-operation-name-{}",
+        std::process::id()
+    ));
+    let app_id = "org.example.Editor";
+    let desktop = root
+        .join("app")
+        .join(app_id)
+        .join("x86_64/stable/active/files/share/applications")
+        .join(format!("{app_id}.desktop"));
+    fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+    fs::write(
+        &desktop,
+        "[Desktop Entry]\nComment=Ignore this line\nName=Text Editor\nName[en]=Localized name\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        flatpak_app_name_from_installation(
+            &format!("{app_id}/x86_64/stable"),
+            &root
+        ),
+        Some("Text Editor".to_owned())
     );
     fs::remove_dir_all(root).unwrap();
 }

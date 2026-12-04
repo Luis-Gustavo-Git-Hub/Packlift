@@ -30,10 +30,16 @@ struct Operation {
     phase: Phase,
     progress: Progress,
     error: String,
-    flatpak_items: String,
+    flatpak_items: Vec<FlatpakOperationItem>,
     finished_at: Option<i64>,
     is_update: bool,
     cancellation: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct FlatpakOperationItem {
+    reference: String,
+    name: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,10 +112,7 @@ fn load_update_history_at(path: &Path) -> Vec<Operation> {
                 phase: phase_from_history(entry["phase"].as_str()?)?,
                 progress: Progress::PREPARING,
                 error: entry["error"].as_str().unwrap_or_default().to_owned(),
-                flatpak_items: entry["flatpak_items"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
+                flatpak_items: flatpak_items_from_history(&entry["flatpak_items"]),
                 finished_at: entry["finished_at"].as_i64(),
                 is_update: entry["update"]
                     .as_bool()
@@ -324,7 +327,7 @@ pub(super) fn submit(
             phase: Phase::Queued,
             progress: Progress::PREPARING,
             error: String::new(),
-            flatpak_items: String::new(),
+            flatpak_items: Vec::new(),
             finished_at: None,
             is_update: is_update_title(title),
             cancellation: Arc::new(AtomicBool::new(false)),
@@ -377,7 +380,9 @@ fn start_next() {
         with_cancellation_token(cancellation, || {
             task(Arc::new(move |line| {
                 if let Some(items) = flatpak_update_items(line) {
-                    let _ = sender.send(OperationEvent::FlatpakItems(items));
+                    let _ = sender.send(OperationEvent::FlatpakItems(flatpak_operation_items(
+                        &items,
+                    )));
                 }
                 let progress = progress_tracker
                     .lock()
@@ -444,7 +449,7 @@ fn start_next() {
 
 enum OperationEvent {
     Progress(Progress),
-    FlatpakItems(String),
+    FlatpakItems(Vec<FlatpakOperationItem>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -621,25 +626,57 @@ fn describe_progress(line: &str) -> Option<Progress> {
     None
 }
 
-fn flatpak_update_items(line: &str) -> Option<String> {
+fn flatpak_update_items(line: &str) -> Option<Vec<String>> {
     line.strip_prefix("Flatpaks being updated: ")
         .map(str::trim)
         .filter(|items| !items.is_empty())
-        .map(str::to_owned)
+        .map(|items| items.split(", ").map(str::to_owned).collect())
 }
 
-fn merge_flatpak_items(existing: &str, next: &str) -> String {
-    let mut items = existing
-        .split(", ")
-        .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    for item in next.split(", ").filter(|item| !item.is_empty()) {
-        if !items.iter().any(|existing| existing == item) {
-            items.push(item.to_owned());
+fn flatpak_operation_items(references: &[String]) -> Vec<FlatpakOperationItem> {
+    references
+        .iter()
+        .filter(|reference| !reference.is_empty())
+        .map(|reference| FlatpakOperationItem {
+            reference: reference.clone(),
+            name: crate::flatpak_app_name(reference),
+        })
+        .collect()
+}
+
+fn merge_flatpak_items(
+    existing: &[FlatpakOperationItem],
+    next: &[FlatpakOperationItem],
+) -> Vec<FlatpakOperationItem> {
+    let mut items = existing.to_vec();
+    for item in next {
+        if !items
+            .iter()
+            .any(|existing| existing.reference == item.reference)
+        {
+            items.push(item.clone());
         }
     }
-    items.join(", ")
+    items
+}
+
+fn flatpak_items_from_history(value: &serde_json::Value) -> Vec<FlatpakOperationItem> {
+    if let Some(items) = value.as_array() {
+        return items
+            .iter()
+            .filter_map(|item| serde_json::from_value(item.clone()).ok())
+            .collect();
+    }
+    value
+        .as_str()
+        .unwrap_or_default()
+        .split(", ")
+        .filter(|reference| !reference.is_empty())
+        .map(|reference| FlatpakOperationItem {
+            reference: reference.to_owned(),
+            name: crate::flatpak_app_name(reference),
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -967,7 +1004,8 @@ struct RunningCard {
     explanation: gtk::Label,
     spinner: gtk::Spinner,
     measurement: gtk::Label,
-    flatpak_items: gtk::Label,
+    flatpak_items: gtk::Box,
+    rendered_flatpak_items: RefCell<Vec<FlatpakOperationItem>>,
     bar: gtk::ProgressBar,
 }
 
@@ -982,10 +1020,7 @@ impl RunningCard {
         card.append(&row);
         let explanation = home_label("", "dim-label");
         card.append(&explanation);
-        let flatpak_items = home_label("", "dim-label");
-        flatpak_items.set_wrap(true);
-        flatpak_items.set_xalign(0.0);
-        flatpak_items.set_selectable(true);
+        let flatpak_items = gtk::Box::new(gtk::Orientation::Vertical, 5);
         flatpak_items.set_visible(false);
         card.append(&flatpak_items);
         let measurement = home_label("", "caption");
@@ -1000,18 +1035,21 @@ impl RunningCard {
             spinner,
             measurement,
             flatpak_items,
+            rendered_flatpak_items: RefCell::new(Vec::new()),
             bar,
         }
     }
 
-    fn update(&self, progress: Progress, apps: &str) {
+    fn update(&self, progress: Progress, apps: &[FlatpakOperationItem]) {
         self.stage.set_text(tr(progress.stage));
         self.explanation.set_text(tr(progress.explanation));
         if apps.is_empty() {
             self.flatpak_items.set_visible(false);
         } else {
-            self.flatpak_items
-                .set_text(&tr("Flatpaks: {apps}").replace("{apps}", apps));
+            if *self.rendered_flatpak_items.borrow() != apps {
+                render_flatpak_items(&self.flatpak_items, apps);
+                *self.rendered_flatpak_items.borrow_mut() = apps.to_vec();
+            }
             self.flatpak_items.set_visible(true);
         }
         let mut details = Vec::new();
@@ -1118,14 +1156,32 @@ fn append_flatpak_items(card: &gtk::Box, entry: &Operation) {
     if entry.flatpak_items.is_empty() {
         return;
     }
-    let apps = home_label(
-        &tr("Flatpaks: {apps}").replace("{apps}", &entry.flatpak_items),
-        "dim-label",
-    );
-    apps.set_wrap(true);
-    apps.set_xalign(0.0);
-    apps.set_selectable(true);
+    let apps = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    render_flatpak_items(&apps, &entry.flatpak_items);
     card.append(&apps);
+}
+
+fn render_flatpak_items(container: &gtk::Box, items: &[FlatpakOperationItem]) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+    for item in items {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let icon = crate::flatpak_app_icon(&item.reference, 32)
+            .map(|paintable| gtk::Image::from_paintable(Some(&paintable)))
+            .unwrap_or_else(|| crate::fallback_icon_image(&item.reference, 32));
+        icon.set_pixel_size(32);
+        icon.set_valign(gtk::Align::Center);
+        row.append(&icon);
+        let name = home_label(&item.name, "dim-label");
+        name.set_xalign(0.0);
+        name.set_hexpand(true);
+        name.set_wrap(true);
+        name.set_selectable(true);
+        row.append(&name);
+        container.append(&row);
+    }
+    container.set_visible(!items.is_empty());
 }
 
 fn append_finished_at(card: &gtk::Box, entry: &Operation) {
@@ -1272,16 +1328,40 @@ mod tests {
     fn flatpak_update_logs_are_parsed_into_the_operation_app_list() {
         assert_eq!(
             flatpak_update_items("Flatpaks being updated: org.example.Editor, org.example.Player"),
-            Some("org.example.Editor, org.example.Player".to_owned())
+            Some(vec![
+                "org.example.Editor".to_owned(),
+                "org.example.Player".to_owned()
+            ])
         );
         assert_eq!(flatpak_update_items("Flatpaks being updated: "), None);
         assert_eq!(flatpak_update_items("Updating 1/2…"), None);
         assert_eq!(
             merge_flatpak_items(
-                "org.example.Editor",
-                "org.example.Platform, org.example.Editor"
+                &[FlatpakOperationItem {
+                    reference: "org.example.Editor".into(),
+                    name: "Editor".into(),
+                }],
+                &[
+                    FlatpakOperationItem {
+                        reference: "org.example.Platform".into(),
+                        name: "Platform".into(),
+                    },
+                    FlatpakOperationItem {
+                        reference: "org.example.Editor".into(),
+                        name: "Editor".into(),
+                    }
+                ]
             ),
-            "org.example.Editor, org.example.Platform"
+            vec![
+                FlatpakOperationItem {
+                    reference: "org.example.Editor".into(),
+                    name: "Editor".into(),
+                },
+                FlatpakOperationItem {
+                    reference: "org.example.Platform".into(),
+                    name: "Platform".into(),
+                }
+            ]
         );
     }
 
@@ -1300,7 +1380,16 @@ mod tests {
             phase: Phase::Done,
             progress: Progress::PREPARING,
             error: String::new(),
-            flatpak_items: "org.example.Editor, org.example.Player".into(),
+            flatpak_items: vec![
+                FlatpakOperationItem {
+                    reference: "org.example.Editor/x86_64/stable".into(),
+                    name: "Text Editor".into(),
+                },
+                FlatpakOperationItem {
+                    reference: "org.example.Player/x86_64/stable".into(),
+                    name: "Music Player".into(),
+                },
+            ],
             finished_at: Some(1_800_000_000),
             is_update: true,
             cancellation: Arc::new(AtomicBool::new(false)),
@@ -1310,8 +1399,8 @@ mod tests {
         assert_eq!(stored[0]["phase"], "completed");
         assert_eq!(stored[0]["finished_at"], 1_800_000_000_i64);
         assert_eq!(
-            stored[0]["flatpak_items"],
-            "org.example.Editor, org.example.Player"
+            stored[0]["flatpak_items"][0]["name"],
+            "Text Editor"
         );
         let restored = load_update_history_at(&path);
         assert_eq!(restored.len(), 1);
@@ -1319,10 +1408,61 @@ mod tests {
         assert_eq!(restored[0].phase, Phase::Done);
         assert_eq!(
             restored[0].flatpak_items,
-            "org.example.Editor, org.example.Player"
+            operations[0].flatpak_items
         );
         assert_eq!(restored[0].finished_at, Some(1_800_000_000));
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn old_flatpak_history_strings_are_upgraded_to_individual_entries() {
+        let old_value = serde_json::json!("org.example.Editor, org.example.Player");
+        let items = flatpak_items_from_history(&old_value);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].reference, "org.example.Editor");
+        assert_eq!(items[1].reference, "org.example.Player");
+        assert!(!items[0].name.is_empty());
+    }
+
+    #[test]
+    fn operations_render_each_flatpak_with_its_own_icon_and_name() {
+        crate::with_gtk_test(|| {
+            let container = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let items = vec![
+                FlatpakOperationItem {
+                    reference: "org.example.Editor/x86_64/stable".into(),
+                    name: "Text Editor".into(),
+                },
+                FlatpakOperationItem {
+                    reference: "org.example.Player/x86_64/stable".into(),
+                    name: "Music Player".into(),
+                },
+            ];
+            render_flatpak_items(&container, &items);
+            assert!(container.first_child().unwrap().next_sibling().is_some());
+            let first_row = container.first_child().unwrap().downcast::<gtk::Box>().unwrap();
+            assert!(first_row.first_child().unwrap().is::<gtk::Image>());
+            assert_eq!(
+                first_row
+                    .last_child()
+                    .unwrap()
+                    .downcast::<gtk::Label>()
+                    .unwrap()
+                    .text(),
+                "Text Editor"
+            );
+            let second_row = first_row.next_sibling().unwrap().downcast::<gtk::Box>().unwrap();
+            assert!(second_row.first_child().unwrap().is::<gtk::Image>());
+            assert_eq!(
+                second_row
+                    .last_child()
+                    .unwrap()
+                    .downcast::<gtk::Label>()
+                    .unwrap()
+                    .text(),
+                "Music Player"
+            );
+        });
     }
 
     #[test]
@@ -1333,7 +1473,7 @@ mod tests {
             let mut progress =
                 system_progress("Receiving delta parts: 5/10 8 MB/s 1.2 GB/2.4 GB").unwrap();
             progress.item = Some((1, 1));
-            running.update(progress, "");
+            running.update(progress, &[]);
 
             assert_eq!(running.stage.text(), tr("Downloading system update"));
             assert!(running.measurement.is_visible());

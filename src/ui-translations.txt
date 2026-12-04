@@ -435,7 +435,6 @@ Removing a Flatpak component|Removendo componente Flatpak|||
 Removing the selected installation from Flatpak.|Removendo a instalação selecionada do Flatpak.|||
 Preparing Flatpak installation|Preparando a instalação do Flatpak|||
 Checking the selected repository and resolving dependencies.|Verificando o repositório escolhido e as dependências.|||
-Flatpaks: {apps}|Flatpaks: {apps}|||
 Finished: {time}|Concluído: {time}|||
 Checking for Flatpak updates|Verificando atualizações de Flatpak|||
 Looking for new versions in the configured repositories.|Procurando novas versões nos repositórios configurados.|||
