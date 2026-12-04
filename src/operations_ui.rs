@@ -1398,18 +1398,12 @@ mod tests {
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(stored[0]["phase"], "completed");
         assert_eq!(stored[0]["finished_at"], 1_800_000_000_i64);
-        assert_eq!(
-            stored[0]["flatpak_items"][0]["name"],
-            "Text Editor"
-        );
+        assert_eq!(stored[0]["flatpak_items"][0]["name"], "Text Editor");
         let restored = load_update_history_at(&path);
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].title, tr("Updating Flatpaks"));
         assert_eq!(restored[0].phase, Phase::Done);
-        assert_eq!(
-            restored[0].flatpak_items,
-            operations[0].flatpak_items
-        );
+        assert_eq!(restored[0].flatpak_items, operations[0].flatpak_items);
         assert_eq!(restored[0].finished_at, Some(1_800_000_000));
         fs::remove_dir_all(folder).unwrap();
     }
@@ -1440,7 +1434,11 @@ mod tests {
             ];
             render_flatpak_items(&container, &items);
             assert!(container.first_child().unwrap().next_sibling().is_some());
-            let first_row = container.first_child().unwrap().downcast::<gtk::Box>().unwrap();
+            let first_row = container
+                .first_child()
+                .unwrap()
+                .downcast::<gtk::Box>()
+                .unwrap();
             assert!(first_row.first_child().unwrap().is::<gtk::Image>());
             assert_eq!(
                 first_row
@@ -1451,7 +1449,11 @@ mod tests {
                     .text(),
                 "Text Editor"
             );
-            let second_row = first_row.next_sibling().unwrap().downcast::<gtk::Box>().unwrap();
+            let second_row = first_row
+                .next_sibling()
+                .unwrap()
+                .downcast::<gtk::Box>()
+                .unwrap();
             assert!(second_row.first_child().unwrap().is::<gtk::Image>());
             assert_eq!(
                 second_row

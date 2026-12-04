@@ -3006,10 +3006,7 @@ fn flatpak_operation_name_comes_from_the_installed_desktop_entry() {
     .unwrap();
 
     assert_eq!(
-        flatpak_app_name_from_installation(
-            &format!("{app_id}/x86_64/stable"),
-            &root
-        ),
+        flatpak_app_name_from_installation(&format!("{app_id}/x86_64/stable"), &root),
         Some("Text Editor".to_owned())
     );
     fs::remove_dir_all(root).unwrap();
