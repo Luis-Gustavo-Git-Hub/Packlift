@@ -811,8 +811,8 @@ fn flathub_collection(runner: &Runner, key: &str, page: usize) -> Result<Value> 
 }
 
 pub fn discovery_page(runner: &Runner, collection: &str, page: usize) -> Result<CatalogPage> {
-    let response = if collection == "game-launchers" {
-        flathub_search(runner, "game launcher", page)?
+    let response = if let Some(query) = discovery_search_query(collection) {
+        flathub_search(runner, query, page)?
     } else {
         flathub_collection(runner, collection, page)?
     };
@@ -828,6 +828,16 @@ pub fn discovery_page(runner: &Runner, collection: &str, page: usize) -> Result<
         apps,
         has_next: response["totalPages"].as_u64().unwrap_or(0) > page as u64,
     })
+}
+
+fn discovery_search_query(collection: &str) -> Option<&'static str> {
+    match collection {
+        "game-launchers" => Some("game launcher"),
+        // The Flathub collection API has no Social category. Search the store
+        // instead so the Socialize tile does not request an invalid endpoint.
+        "social-apps" => Some("social networking"),
+        _ => None,
+    }
 }
 
 fn flathub_search(runner: &Runner, query: &str, page: usize) -> Result<Value> {
@@ -1961,6 +1971,15 @@ mod tests {
         assert_eq!(page.apps.len(), 1);
         assert_eq!(page.apps[0].reference, "app/org.example.App/x86_64/stable");
         assert!(!page.has_next);
+    }
+
+    #[test]
+    fn social_store_collection_uses_search_instead_of_invalid_flathub_category() {
+        assert_eq!(
+            discovery_search_query("social-apps"),
+            Some("social networking")
+        );
+        assert_eq!(discovery_search_query("category/Social"), None);
     }
 
     #[test]

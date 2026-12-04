@@ -794,7 +794,7 @@ impl StoreView {
                 "play",
             ),
             (
-                "category/Social",
+                "social-apps",
                 "Socialize",
                 "chat-message-new-symbolic",
                 "socialize",
