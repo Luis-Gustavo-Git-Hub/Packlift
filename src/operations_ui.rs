@@ -936,7 +936,7 @@ pub(super) fn panel() -> gtk::Box {
         if let Some(background) = background.upgrade() {
             background.set_visible(progress.is_some());
             if let Some(progress) = progress {
-                background_card.update(progress, "");
+                background_card.update(progress, &[]);
             }
         }
         HISTORY.with_borrow(|history| {
