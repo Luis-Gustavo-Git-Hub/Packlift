@@ -850,11 +850,22 @@ const LIBRARY_FILTERS: &[LibraryFilter] = &[
     ("Proton", |app| {
         app["method"] == "wine" && app["runtime"] == "proton"
     }),
-    ("Local Linux apps", |app| app["method"] == "local"),
+    ("AppImages", is_appimage_record),
+    ("Local Linux apps", |app| {
+        app["method"] == "local" && !is_appimage_record(app)
+    }),
     ("Native Linux packages", |app| app["method"] == "native"),
     ("Toolbx apps", |app| app["method"] == "toolbox"),
     ("Other apps", |app| app["method"] != "flatpak"),
 ];
+
+fn is_appimage_record(record: &Value) -> bool {
+    record["method"] == "local"
+        && (record["managed_appimage"] == true
+            || record["directory"].as_str().is_some_and(|directory| {
+                Path::new(directory).join("program.AppImage").is_file()
+            }))
+}
 
 fn home_label(text: &str, class: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
@@ -942,6 +953,7 @@ fn library_subtitle(record: &Value) -> String {
         ),
         "native" => tr("Installed on this system").into(),
         "flatpak" => flatpak_scope_label(record),
+        _ if is_appimage_record(record) => tr("AppImage").into(),
         _ if record["sandbox_only"].as_bool() == Some(true) => tr("Sandbox application").into(),
         _ => tr("Local Linux application").into(),
     };
@@ -1189,6 +1201,7 @@ fn library_detail(
         "wine" => tr("Windows program").to_owned(),
         "toolbox" => tr("Toolbx container").to_owned(),
         "native" => tr("Installed on this system").to_owned(),
+        _ if is_appimage_record(&record) => tr("AppImage").to_owned(),
         _ if record["sandbox_only"].as_bool() == Some(true) => tr("Sandbox application").to_owned(),
         _ => tr("Local Linux application").to_owned(),
     };
@@ -3423,6 +3436,51 @@ fn windows_app_details_omit_the_empty_permissions_section() {
         panic!("Windows app details must not build a Flatpak permissions editor")
     });
     assert!(widgets.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn appimages_have_a_dedicated_library_filter_and_label() {
+    let appimage = serde_json::json!({
+        "id": "current-appimage",
+        "method": "local",
+        "managed_appimage": true,
+        "name": "Current AppImage",
+    });
+    let appimage_filter = LIBRARY_FILTERS
+        .iter()
+        .find(|(label, _)| *label == "AppImages")
+        .unwrap()
+        .1;
+    let local_linux_filter = LIBRARY_FILTERS
+        .iter()
+        .find(|(label, _)| *label == "Local Linux apps")
+        .unwrap()
+        .1;
+    assert!(appimage_filter(&appimage));
+    assert!(!local_linux_filter(&appimage));
+    assert_eq!(library_subtitle(&appimage), tr("AppImage"));
+
+    let directory = std::env::temp_dir().join(format!(
+        "packlift-legacy-appimage-library-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("program.AppImage"), b"legacy image").unwrap();
+    let legacy_appimage = serde_json::json!({
+        "id": "legacy-appimage",
+        "method": "local",
+        "name": "Legacy AppImage",
+        "directory": directory,
+    });
+    assert!(appimage_filter(&legacy_appimage));
+    assert!(!local_linux_filter(&legacy_appimage));
+    std::fs::remove_dir_all(directory).unwrap();
+
+    let local_binary = serde_json::json!({"method":"local", "name":"Local binary"});
+    assert!(!appimage_filter(&local_binary));
+    assert!(local_linux_filter(&local_binary));
 }
 
 #[cfg(test)]

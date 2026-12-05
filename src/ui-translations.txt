@@ -373,6 +373,7 @@ Some Flatpak repositories could not be checked.|Não foi possível consultar alg
 Automatic Flatpak updates could not finish. Packlift will try again.|A atualização automática do Flatpak não terminou. O Packlift vai tentar de novo.|La actualización automática de Flatpak no terminó. Packlift volverá a intentarlo.|Не удалось завершить автообновление Flatpak. Packlift повторит попытку.|Flatpak 自动更新未完成。Packlift 将重试。
 Some Flatpak updates are still pending.|Ainda há atualizações Flatpak pendentes.|Todavía hay actualizaciones de Flatpak pendientes.|Некоторые обновления Flatpak ещё не установлены.|仍有待安装的 Flatpak 更新。
 AppImages|AppImages|AppImages|AppImage|AppImage
+AppImage|AppImage|AppImage|AppImage|AppImage
 AppImage update support is unavailable.|O suporte a atualizações de AppImage não está disponível.|La compatibilidad con actualizaciones de AppImage no está disponible.|Поддержка обновлений AppImage недоступна.|AppImage 更新支持不可用。
 Some AppImages could not be checked.|Não foi possível verificar alguns AppImages.|No se pudieron comprobar algunas AppImages.|Не удалось проверить некоторые AppImage.|无法检查部分 AppImage。
 1 AppImage update available|Há atualização para 1 AppImage|Hay una actualización disponible para 1 AppImage|Доступно обновление для 1 AppImage|有 1 个 AppImage 更新
