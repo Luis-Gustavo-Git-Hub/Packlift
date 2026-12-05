@@ -862,9 +862,9 @@ const LIBRARY_FILTERS: &[LibraryFilter] = &[
 fn is_appimage_record(record: &Value) -> bool {
     record["method"] == "local"
         && (record["managed_appimage"] == true
-            || record["directory"].as_str().is_some_and(|directory| {
-                Path::new(directory).join("program.AppImage").is_file()
-            }))
+            || record["directory"]
+                .as_str()
+                .is_some_and(|directory| Path::new(directory).join("program.AppImage").is_file()))
 }
 
 fn home_label(text: &str, class: &str) -> gtk::Label {
