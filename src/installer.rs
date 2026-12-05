@@ -4143,7 +4143,7 @@ fn appimage_install_directory(
     managed_appimage_path(data, id)
         .ok_or_else(|| PackliftError::Message("Invalid AppImage identifier.".into()))?;
     if configured.is_empty() {
-        return Ok(home.join("AppImages").join("Packlift").join(id));
+        return Ok(home.join("Appimagem").join(id));
     }
     let folder = Path::new(configured);
     if !folder.is_absolute() || !folder.is_dir() {
@@ -7613,7 +7613,7 @@ mod tests {
         );
         assert_eq!(
             appimage_install_directory(&installer.data, &temp, "", "12345678901234567890").unwrap(),
-            temp.join("AppImages/Packlift/12345678901234567890")
+            temp.join("Appimagem/12345678901234567890")
         );
         assert_eq!(
             appimage_install_directory(

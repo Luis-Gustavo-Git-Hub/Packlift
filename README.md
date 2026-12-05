@@ -10,7 +10,7 @@ Packlift is a GTK4 and libadwaita app for installing Linux packages and adding W
 | `.rpm` | DNF on Fedora and RHEL-based distributions, or Zypper on openSUSE. Other distributions use a Fedora Toolbx container. |
 | `.pkg.tar.zst` | Pacman on Arch Linux or in an Arch Toolbx container. |
 | `.flatpak`, `.flatpakref` | Flatpak installs the bundle or repository reference for your user account. |
-| `.AppImage` | Stored as an executable in Packlift's data directory. Type 2 AppImages run in extraction mode. |
+| `.AppImage` | Stored by default in its own folder under `~/Appimagem`. Type 2 AppImages run in extraction mode. |
 | `.tar.gz`, `.tar.xz` | Extracted locally and launched with a compatible executable. |
 | `.exe`, `.msi`, `.setup` | Run a Windows installer with Wine or Proton. Existing `.exe` games can be added directly to the applications menu. |
 
