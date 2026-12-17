@@ -363,7 +363,7 @@ fn create_store(app: &adw::Application, window: &adw::ApplicationWindow) -> Stor
     catalog.append(&feature);
     let category_tiles = discovery_grid();
     catalog.append(&category_tiles);
-    catalog.append(&loading_screen);
+    body.append(&loading_screen);
     let discover_heading = home_label(tr("Trending"), "title-2");
     discover_heading.set_visible(false);
     catalog.append(&discover_heading);
@@ -477,44 +477,12 @@ fn store_loading_screen() -> (gtk::Box, gtk::Label) {
     heading.append(&status);
     screen.append(&heading);
 
-    let cards = gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(3)
-        .homogeneous(true)
-        .row_spacing(10)
-        .column_spacing(10)
-        .build();
-    for _ in 0..6 {
-        cards.append(&store_loading_card());
-    }
-    screen.append(&cards);
     (screen, status)
 }
 
-fn store_loading_card() -> gtk::Box {
-    let card = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    card.add_css_class("packlift-store-skeleton-card");
-    card.set_size_request(190, 82);
-
-    let icon = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    icon.add_css_class("packlift-store-skeleton-icon");
-    icon.set_size_request(48, 48);
-    card.append(&icon);
-
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    text.set_valign(gtk::Align::Center);
-    text.set_hexpand(true);
-    let name = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    name.add_css_class("packlift-store-skeleton-line");
-    name.set_size_request(100, 11);
-    let description = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    description.add_css_class("packlift-store-skeleton-line");
-    description.set_size_request(72, 9);
-    text.append(&name);
-    text.append(&description);
-    card.append(&text);
-    card
+fn show_store_loading(screen: &gtk::Box, scroll: &gtk::ScrolledWindow, loading: bool) {
+    screen.set_visible(loading);
+    scroll.set_visible(!loading);
 }
 
 impl StoreView {
@@ -534,8 +502,7 @@ impl StoreView {
             self.previous.set_sensitive(false);
             self.next.set_sensitive(false);
         } else {
-            self.loading_screen.set_visible(false);
-            self.scroll.set_visible(true);
+            show_store_loading(&self.loading_screen, &self.scroll, false);
             self.status.set_visible(!self.status.text().is_empty());
         }
     }
@@ -543,7 +510,7 @@ impl StoreView {
     fn load_remotes(self: &Rc<Self>) {
         self.set_busy(true);
         self.set_status(tr("Loading repositories…"));
-        self.loading_screen.set_visible(true);
+        show_store_loading(&self.loading_screen, &self.scroll, true);
         self.loading_status.set_text(tr("Loading repositories…"));
         self.status.set_visible(false);
         let view = self.clone();
@@ -675,7 +642,7 @@ impl StoreView {
             self.page_label.set_text("");
             self.set_status(tr("Searching the store…"));
             self.loading_status.set_text(tr("Searching the store…"));
-            self.loading_screen.set_visible(true);
+            show_store_loading(&self.loading_screen, &self.scroll, true);
             self.status.set_visible(false);
         }
         let view = self.clone();
@@ -1278,6 +1245,19 @@ fn set_discovery_preview_state(
 #[cfg(test)]
 mod discovery_preview_tests {
     use super::*;
+
+    #[test]
+    fn loading_hides_the_catalog_until_the_request_finishes() {
+        crate::with_gtk_test(|| {
+            let (screen, _) = store_loading_screen();
+            let scroll = gtk::ScrolledWindow::new();
+            for loading in [true, false] {
+                show_store_loading(&screen, &scroll, loading);
+                assert_eq!(screen.is_visible(), loading);
+                assert_eq!(scroll.is_visible(), !loading);
+            }
+        });
+    }
 
     #[test]
     fn preview_loading_keeps_retry_hidden_until_results_arrive() {

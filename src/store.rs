@@ -56,7 +56,7 @@ impl Remote {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum CatalogIcon {
     Flathub(Option<String>),
     AppStream(PathBuf),
@@ -882,7 +882,7 @@ fn flathub_catalog_app(hit: &Value) -> Option<CatalogApp> {
             hit["icon"]
                 .as_str()
                 .filter(|url| flathub_media(url))
-                .map(flathub_icon_hd),
+                .map(str::to_owned),
         )),
     })
 }
@@ -1319,11 +1319,6 @@ pub fn screenshot_bytes(runner: &Runner, url: &str) -> Result<Vec<u8>> {
     fetch_with_timeout(runner, url, None, 18, 8 * 1024 * 1024)
 }
 
-fn flathub_icon_hd(url: &str) -> String {
-    url.replace("/icons/128x128/", "/icons/128x128@2/")
-        .replace("/icons/64x64/", "/icons/128x128@2/")
-}
-
 pub fn catalog_icon_bytes(runner: &Runner, icon: &CatalogIcon, id: &str) -> Option<Vec<u8>> {
     if !valid_app_id(id) {
         return None;
@@ -1358,8 +1353,7 @@ pub fn catalog_icon_bytes(runner: &Runner, icon: &CatalogIcon, id: &str) -> Opti
             .ok()?;
             let metadata: Value = serde_json::from_slice(&metadata).ok()?;
             let icon = metadata["icon"].as_str()?;
-            let hd = flathub_icon_hd(icon);
-            get(&hd).or_else(|| (hd != icon).then(|| get(icon)).flatten())
+            get(icon)
         }
         CatalogIcon::AppStream(directory) => ["128x128@2", "128x128", "64x64@2", "64x64"]
             .iter()
@@ -1928,6 +1922,16 @@ fn valid_path_component(component: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_keeps_the_published_icon_url() {
+        let url = "https://dl.flathub.org/media/org/example/App/icons/128x128/org.example.App.png";
+        let hit = serde_json::json!({"app_id":"org.example.App","icon":url});
+        assert_eq!(
+            flathub_catalog_app(&hit).unwrap().icon,
+            Some(CatalogIcon::Flathub(Some(url.into())))
+        );
+    }
 
     #[test]
     fn store_cache_pruning_removes_stale_and_excess_entries_without_following_links() {

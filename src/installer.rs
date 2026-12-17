@@ -21,7 +21,7 @@ use crate::{
 
 const FLATPAK_WINE: &str = "org.winehq.Wine//wow64-25.08";
 const DEFAULT_PROTON: &str = "GE-Proton";
-const APPIMAGE_ICON_QUALITY_VERSION: u64 = 1;
+const APPIMAGE_ICON_QUALITY_VERSION: u64 = 2;
 type RpmHeaderIndex = HashMap<u32, (u32, u32, u32)>;
 type SystemLauncher = (String, Vec<String>, String, bool, String);
 
@@ -1098,6 +1098,8 @@ impl Installer {
                 "*.png".into(),
                 "*.svg".into(),
                 "*.xpm".into(),
+                "usr/share/icons/hicolor/*/apps/*".into(),
+                "usr/share/pixmaps/*".into(),
             ],
             true,
         )?;
@@ -2051,16 +2053,18 @@ fi"#
             ));
         }
         let directory = if package.kind == "appimage" {
-            appimage_install_directory(
+            let base = appimage_install_directory(
                 &self.data,
                 &crate::system::home_dir(),
                 &self.preferences().1,
                 &identifier,
-            )?
+            )?;
+            create_appimage_directory(&base, &package.name)?
         } else {
-            self.data.join("installed").join(&identifier)
+            let directory = self.data.join("installed").join(&identifier);
+            fs::create_dir_all(&directory)?;
+            directory
         };
-        fs::create_dir_all(&directory)?;
         let sandbox_only = !host_access_available();
         let result =
             self.install_local_payload(package, machine, &identifier, &directory, sandbox_only);
@@ -4134,6 +4138,28 @@ pub fn managed_appimage_path(data: &Path, id: &str) -> Option<PathBuf> {
         .then(|| data.join("installed").join(id).join("program.AppImage"))
 }
 
+fn create_appimage_directory(base: &Path, name: &str) -> Result<PathBuf> {
+    fs::create_dir_all(base)?;
+    let clean: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || " -_.".contains(*c))
+        .take(56)
+        .collect();
+    let clean = clean.trim_matches([' ', '.']);
+    let name = if clean.is_empty() { "AppImage" } else { clean };
+    let mut path = base.join(name);
+    for number in 2_u64.. {
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                path = base.join(format!("{name} ({number})"));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!()
+}
+
 fn appimage_install_directory(
     data: &Path,
     home: &Path,
@@ -4143,7 +4169,7 @@ fn appimage_install_directory(
     managed_appimage_path(data, id)
         .ok_or_else(|| PackliftError::Message("Invalid AppImage identifier.".into()))?;
     if configured.is_empty() {
-        return Ok(home.join("Appimagem").join(id));
+        return Ok(home.join("Appimagem"));
     }
     let folder = Path::new(configured);
     if !folder.is_absolute() || !folder.is_dir() {
@@ -4152,7 +4178,7 @@ fn appimage_install_directory(
                 .into(),
         ));
     }
-    Ok(folder.join("Packlift").join(id))
+    Ok(folder.join("Packlift"))
 }
 
 pub fn managed_appimage_path_for_record(data: &Path, record: &Value) -> Option<PathBuf> {
@@ -4684,7 +4710,10 @@ fn appimage_icon_candidate_priority(name: &str, requested_icon: &str) -> (bool, 
             .unwrap_or(value)
             .to_ascii_lowercase()
     };
-    let requested = stem(requested_icon);
+    let requested = match requested_icon.to_ascii_lowercase().rsplit('.').next() {
+        Some("png" | "svg" | "xpm") => stem(requested_icon),
+        _ => requested_icon.to_ascii_lowercase(),
+    };
     let candidate_stem = path
         .file_stem()
         .and_then(|value| value.to_str())
@@ -7613,7 +7642,7 @@ mod tests {
         );
         assert_eq!(
             appimage_install_directory(&installer.data, &temp, "", "12345678901234567890").unwrap(),
-            temp.join("Appimagem/12345678901234567890")
+            temp.join("Appimagem")
         );
         assert_eq!(
             appimage_install_directory(
@@ -7623,7 +7652,7 @@ mod tests {
                 "12345678901234567890"
             )
             .unwrap(),
-            folder.join("Packlift/12345678901234567890")
+            folder.join("Packlift")
         );
         assert!(appimage_install_directory(
             &installer.data,
@@ -7632,6 +7661,15 @@ mod tests {
             "12345678901234567890"
         )
         .is_err());
+        let base = folder.join("Packlift");
+        assert_eq!(
+            super::create_appimage_directory(&base, "../Meu Editor").unwrap(),
+            base.join("Meu Editor")
+        );
+        assert_eq!(
+            super::create_appimage_directory(&base, "Meu Editor").unwrap(),
+            base.join("Meu Editor (2)")
+        );
         assert!(installer.save_preferences("wine", "relative/path").is_err());
         fs::remove_dir_all(temp).unwrap();
     }
@@ -7718,6 +7756,7 @@ mod tests {
         let requested = "org.example.Editor.png";
         let low = "usr/share/icons/hicolor/128x128/apps/org.example.Editor.png";
         let high = "usr/share/icons/hicolor/512x512/apps/org.example.Editor.png";
+        assert!(appimage_icon_candidate_priority(high, "org.example.Editor").0);
         let unrelated = "usr/share/icons/hicolor/1024x1024/apps/other-app.png";
         assert!(
             appimage_icon_candidate_priority(high, requested)
