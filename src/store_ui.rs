@@ -1247,6 +1247,21 @@ mod discovery_preview_tests {
     use super::*;
 
     #[test]
+    fn catalog_png_replaces_the_placeholder_at_card_size() {
+        crate::with_gtk_test(|| {
+            let png = include_bytes!("../data/io.github.luis_gustavo_git_hub.Packlift.png");
+            let texture = decode_catalog_icon(png.to_vec()).unwrap();
+            let image = gtk::Image::from_icon_name("application-x-executable-symbolic");
+            paint_icon(&image, &texture, 40);
+            assert_eq!(image.pixel_size(), 40);
+            assert_eq!(
+                image.paintable().unwrap().intrinsic_width(),
+                texture.width()
+            );
+        });
+    }
+
+    #[test]
     fn loading_hides_the_catalog_until_the_request_finishes() {
         crate::with_gtk_test(|| {
             let (screen, _) = store_loading_screen();
@@ -3646,7 +3661,7 @@ type IconTarget = (glib::WeakRef<gtk::Image>, i32);
 
 #[derive(Default)]
 struct IconQueue {
-    ready: HashMap<IconKey, gtk::gdk_pixbuf::Pixbuf>,
+    ready: HashMap<IconKey, gtk::gdk::Texture>,
     pending: HashMap<IconKey, Vec<IconTarget>>,
     queue: VecDeque<IconKey>,
     active: usize,
@@ -3660,20 +3675,19 @@ thread_local! {
 fn catalog_icon(app: &CatalogApp, size: i32) -> gtk::Image {
     let has_icon = gtk::gdk::Display::default()
         .is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(&app.id));
-    let fallback = if has_icon {
-        &app.id
+    let image = if has_icon {
+        gtk::Image::from_icon_name(&app.id)
     } else {
-        "application-x-executable-symbolic"
+        crate::fallback_icon_image(&app.id, size)
     };
-    let image = gtk::Image::from_icon_name(fallback);
     image.set_pixel_size(size);
     image.set_size_request(size, size);
     if let Some(source) = app.icon.clone() {
         let key = (source, app.id.clone());
         // Cache hits must be painted before mapping so the fallback does not flash.
         let ready = ICONS.with_borrow(|icons| icons.ready.get(&key).cloned());
-        if let Some(pixbuf) = ready {
-            paint_icon(&image, &pixbuf, size);
+        if let Some(texture) = ready {
+            paint_icon(&image, &texture, size);
         } else {
             queue_icon(&image, size, &key);
             image.connect_map(move |image| queue_icon(image, size, &key));
@@ -3684,8 +3698,8 @@ fn catalog_icon(app: &CatalogApp, size: i32) -> gtk::Image {
 
 fn queue_icon(image: &gtk::Image, size: i32, key: &IconKey) {
     let ready = ICONS.with_borrow_mut(|icons| {
-        if let Some(pixbuf) = icons.ready.get(key) {
-            return Some(pixbuf.clone());
+        if let Some(texture) = icons.ready.get(key) {
+            return Some(texture.clone());
         }
         match icons.pending.entry(key.clone()) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -3705,8 +3719,8 @@ fn queue_icon(image: &gtk::Image, size: i32, key: &IconKey) {
         }
         None
     });
-    if let Some(pixbuf) = ready {
-        paint_icon(image, &pixbuf, size);
+    if let Some(texture) = ready {
+        paint_icon(image, &texture, size);
     }
 }
 
@@ -3744,27 +3758,23 @@ fn load_queued_icons() {
                     .and_then(|runner| store::catalog_icon_bytes(&runner, &source, &id))
             },
             move |bytes| {
-                let pixbuf = bytes.and_then(|bytes| {
-                    let stream =
-                        gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
-                    gtk::gdk_pixbuf::Pixbuf::from_stream(&stream, gio::Cancellable::NONE).ok()
-                });
+                let texture = bytes.and_then(decode_catalog_icon);
                 let targets = ICONS.with_borrow_mut(|icons| {
                     icons.active -= 1;
-                    if let Some(pixbuf) = &pixbuf {
+                    if let Some(texture) = &texture {
                         if icons.ready.len() >= 160 {
                             if let Some(old_key) = icons.ready.keys().next().cloned() {
                                 icons.ready.remove(&old_key);
                             }
                         }
-                        icons.ready.insert(key.clone(), pixbuf.clone());
+                        icons.ready.insert(key.clone(), texture.clone());
                     }
                     icons.pending.remove(&key).unwrap_or_default()
                 });
-                if let Some(pixbuf) = pixbuf {
+                if let Some(texture) = texture {
                     for (image, size) in targets {
                         if let Some(image) = image.upgrade() {
-                            paint_icon(&image, &pixbuf, size);
+                            paint_icon(&image, &texture, size);
                         }
                     }
                 }
@@ -3774,8 +3784,12 @@ fn load_queued_icons() {
     }
 }
 
-fn paint_icon(image: &gtk::Image, pixbuf: &gtk::gdk_pixbuf::Pixbuf, size: i32) {
-    image.set_paintable(Some(&gtk::gdk::Texture::for_pixbuf(pixbuf)));
+fn decode_catalog_icon(bytes: Vec<u8>) -> Option<gtk::gdk::Texture> {
+    gtk::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok()
+}
+
+fn paint_icon(image: &gtk::Image, texture: &gtk::gdk::Texture, size: i32) {
+    image.set_paintable(Some(texture));
     image.set_pixel_size(size);
 }
 

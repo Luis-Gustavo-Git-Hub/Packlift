@@ -7750,6 +7750,74 @@ mod tests {
     }
 
     #[test]
+    fn appimage_nested_png_reaches_library_and_launcher() {
+        use super::{fs, Installer, Package};
+        use std::{process::Command, sync::Arc};
+        let root = std::env::temp_dir().join(format!("packlift-squash-{}", std::process::id()));
+        let source = root.join("source");
+        let nested = source.join("usr/share/icons/hicolor/256x256/apps");
+        fs::create_dir_all(&nested).unwrap();
+        let png = include_bytes!("../data/io.github.luis_gustavo_git_hub.Packlift.png");
+        fs::write(nested.join("org.example.Editor.png"), png).unwrap();
+        fs::write(source.join("org.example.Editor.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(
+            source.join("Editor.desktop"),
+            "[Desktop Entry]\nName=My Editor\nIcon=org.example.Editor\n",
+        )
+        .unwrap();
+        fs::write(source.join("AppRun"), "#!/bin/sh\n").unwrap();
+        let squash = root.join("image.sq");
+        assert!(Command::new("mksquashfs")
+            .arg(&source)
+            .arg(&squash)
+            .args(["-noappend", "-processors", "1"])
+            .status()
+            .unwrap()
+            .success());
+        let mut bytes = vec![0; 64];
+        bytes[4..6].copy_from_slice(&[2, 1]);
+        bytes[8..11].copy_from_slice(b"AI\x02");
+        bytes[40] = 64;
+        bytes.extend(fs::read(squash).unwrap());
+        let mut package = Package {
+            path: root.join("Editor.AppImage"),
+            kind: "appimage".into(),
+            digest: "fixture".into(),
+            ..Package::default()
+        };
+        fs::write(&package.path, bytes).unwrap();
+        let installer = Installer::new(
+            Arc::new(|_| {}),
+            Some(root.join("data")),
+            Some(root.join("applications")),
+        )
+        .unwrap();
+        installer.inspect_appimage(&mut package).unwrap();
+        assert_eq!(package.name, "My Editor");
+        let directory = super::create_appimage_directory(&root, &package.name).unwrap();
+        let record = installer
+            .install_local_payload(
+                &package,
+                std::env::consts::ARCH,
+                "12345678901234567890",
+                &directory,
+                false,
+            )
+            .unwrap();
+        let entry = &record["exports"][0];
+        let menu = entry["linux_menu_icon"].as_str().unwrap();
+        assert_eq!(
+            fs::read(entry["icon"].as_str().unwrap()).unwrap(),
+            png.as_slice()
+        );
+        assert_eq!(fs::read(menu).unwrap(), png.as_slice());
+        assert!(fs::read_to_string(entry["desktop"].as_str().unwrap())
+            .unwrap()
+            .contains(&format!("Icon={menu}\n")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn appimage_icons_prefer_exact_names_and_the_highest_available_resolution() {
         use super::{appimage_icon_candidate_priority, appimage_icon_resolution};
 
