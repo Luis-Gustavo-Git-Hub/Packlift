@@ -605,3 +605,6 @@ Saving Windows defaults…|Salvando padrões do Windows…|||
 Inherit ({value})|Herdar ({value})|||
 Settings are ready.|As configurações estão prontas.|||
 Unsaved changes|Alterações não salvas|||
+Downloading AppImage|Baixando AppImage|Descargando AppImage|Загрузка AppImage|正在下载 AppImage
+Downloading Flatpak|Baixando Flatpak|Descargando Flatpak|Загрузка Flatpak|正在下载 Flatpak
+Verifying AppImage download|Verificando o AppImage baixado|Verificando la descarga de AppImage|Проверка загруженного AppImage|正在验证下载的 AppImage

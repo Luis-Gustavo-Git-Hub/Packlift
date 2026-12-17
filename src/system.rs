@@ -124,6 +124,27 @@ impl Runner {
         self.run_streaming(args, local, watch_bus, check, false)
     }
 
+    pub fn run_flatpak_transaction(&self, args: &[String]) -> Result<Output> {
+        if !self.available("script") {
+            return self.run(args, false, true, true);
+        }
+        // Flatpak only prints its live download table on a terminal.
+        let command = args
+            .iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.run_with_terminal_progress(&[
+            "env".into(),
+            "LC_ALL=C.UTF-8".into(),
+            "TERM=xterm".into(),
+            "script".into(),
+            "-qefc".into(),
+            format!("stty cols 200 rows 48; exec {command}"),
+            "/dev/null".into(),
+        ])
+    }
+
     pub fn run_with_terminal_progress(&self, args: &[String]) -> Result<Output> {
         self.run_streaming(args, false, true, true, true)
     }

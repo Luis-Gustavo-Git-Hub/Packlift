@@ -18,7 +18,7 @@ use packlift::{
     system::{packlift_data_dir, with_cancellation_token, LogHandler},
 };
 
-use crate::{home_label, i18n::tr, text_button};
+use crate::{home_label, i18n::tr, text_button, updates_ui::Source};
 
 type Task = Box<dyn FnOnce(LogHandler) -> Result<Option<serde_json::Value>> + Send>;
 type Complete = Box<dyn FnOnce(Result<Option<serde_json::Value>>)>;
@@ -66,7 +66,7 @@ thread_local! {
     static HISTORY: RefCell<Vec<Operation>> = const { RefCell::new(Vec::new()) };
     static HISTORY_LOADED: Cell<bool> = const { Cell::new(false) };
     static LISTENERS: RefCell<Vec<(glib::WeakRef<gtk::Widget>, Rc<Changed>)>> = const { RefCell::new(Vec::new()) };
-    static BACKGROUND_SYSTEM_PROGRESS: Cell<Option<Progress>> = const { Cell::new(None) };
+    static BACKGROUND_PROGRESS: Cell<[Option<Progress>; 3]> = const { Cell::new([None; 3]) };
     static BACKGROUND_WATCH_STARTED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -196,23 +196,41 @@ fn now_epoch() -> i64 {
         .unwrap_or_default()
 }
 
-pub(super) fn publish_background_system_update<T>(
+const SOURCES: [Source; 3] = [Source::System, Source::Flatpaks, Source::AppImages];
+
+fn progress_path(data: &Path, source: Source) -> PathBuf {
+    data.join(match source {
+        Source::System => "system-update.progress",
+        Source::Flatpaks => "flatpak-update.progress",
+        Source::AppImages => "appimage-update.progress",
+    })
+}
+
+pub(super) fn publish_background_update<T>(
+    source: Source,
     log: LogHandler,
     task: impl FnOnce(LogHandler) -> Result<T>,
 ) -> Result<T> {
     let data = packlift_data_dir();
     fs::create_dir_all(&data)?;
-    let lock = open_system_progress_lock(&data)?;
+    let path = progress_path(&data, source);
+    let lock = open_progress_lock(&path)?;
     FileExt::try_lock_exclusive(&lock)?;
-    let path = data.join("system-update.progress");
     let _ = fs::remove_file(&path);
-    let write_lock = Mutex::new(());
+    let tracker = Mutex::new(ProgressTracker::default());
     task(Arc::new(move |line| {
         log(line);
-        if system_progress(line).is_some() {
-            if let Ok(_guard) = write_lock.lock() {
+        if let Ok(mut tracker) = tracker.lock() {
+            if let Some(progress) = describe_progress_with_tracker(line, &mut tracker) {
                 let temporary = path.with_extension("tmp");
-                if fs::write(&temporary, line).is_ok() {
+                let snapshot = serde_json::json!([
+                    line,
+                    progress.item,
+                    progress.percent,
+                    progress.downloaded,
+                    progress.download_total
+                ]);
+                if fs::write(&temporary, snapshot.to_string()).is_ok() {
                     let _ = fs::rename(temporary, &path);
                 }
             }
@@ -220,39 +238,62 @@ pub(super) fn publish_background_system_update<T>(
     }))
 }
 
-fn open_system_progress_lock(data: &Path) -> std::io::Result<fs::File> {
+fn open_progress_lock(path: &Path) -> std::io::Result<fs::File> {
     fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(data.join("system-update.lock"))
+        .open(path.with_extension("lock"))
 }
 
-fn read_background_system_progress(data: &Path) -> Option<Progress> {
-    let lock = fs::File::open(data.join("system-update.lock")).ok()?;
+fn progress_snapshot(text: &str) -> Option<Progress> {
+    type Snapshot = (
+        String,
+        Option<(u32, u32)>,
+        Option<u8>,
+        Option<u64>,
+        Option<u64>,
+    );
+    let Ok((line, item, percent, downloaded, download_total)) =
+        serde_json::from_str::<Snapshot>(text)
+    else {
+        return describe_progress(text);
+    };
+    let stage = describe_progress_with_tracker(&line, &mut ProgressTracker::default())?;
+    Some(Progress {
+        item,
+        percent,
+        downloaded,
+        download_total,
+        ..stage
+    })
+}
+
+fn read_background_progress(data: &Path, source: Source) -> Option<Progress> {
+    let path = progress_path(data, source);
+    let lock = fs::File::open(path.with_extension("lock")).ok()?;
     if FileExt::try_lock_shared(&lock).err()?.kind() != std::io::ErrorKind::WouldBlock {
         return None;
     }
-    let progress = fs::read_to_string(data.join("system-update.progress"))
+    let progress = fs::read_to_string(path)
         .ok()
-        .and_then(|line| system_progress(&line));
+        .and_then(|line| progress_snapshot(&line));
     Some(progress.unwrap_or(Progress::PREPARING))
 }
 
-pub(super) fn background_system_update_running() -> bool {
-    BACKGROUND_SYSTEM_PROGRESS.with(|progress| progress.get().is_some())
+pub(super) fn background_running(source: Source) -> bool {
+    BACKGROUND_PROGRESS.with(|state| state.get()[source as usize].is_some())
 }
 
-pub(super) fn watch_background_system_update() {
+pub(super) fn watch_background_updates() {
     if BACKGROUND_WATCH_STARTED.with(|started| started.replace(true)) {
         return;
     }
     let data = packlift_data_dir();
     let refresh = move || {
-        let progress = read_background_system_progress(&data);
-        let changed = BACKGROUND_SYSTEM_PROGRESS.with(|state| state.replace(progress) != progress);
-        if changed {
+        let progress = SOURCES.map(|source| read_background_progress(&data, source));
+        if BACKGROUND_PROGRESS.with(|state| state.replace(progress) != progress) {
             notify();
         }
     };
@@ -485,6 +526,36 @@ fn describe_progress(line: &str) -> Option<Progress> {
     if let Some(progress) = system_progress(line) {
         return Some(progress);
     }
+    let appimage = line.starts_with("AppImage download:");
+    if appimage
+        || (line.rsplit_once(" / ").is_some_and(|(row, _)| {
+            row.split_whitespace()
+                .any(|part| matches!(part, "|" | "/" | "—" | "\\" | "↓"))
+        }) && transfer_sizes(line).1.is_some())
+    {
+        let (downloaded, download_total) = transfer_sizes(line);
+        let downloaded = downloaded?;
+        let percent = download_total
+            .filter(|total| *total > 0 && *total >= downloaded)
+            .map(|total| (u128::from(downloaded) * 100 / u128::from(total)) as u8);
+        let stage = if appimage {
+            Progress::stage(
+                "Downloading AppImage",
+                "Downloading and replacing the installed file.",
+            )
+        } else {
+            Progress::stage(
+                "Downloading Flatpak",
+                "Downloading and deploying the app and any required runtimes.",
+            )
+        };
+        return Some(Progress {
+            downloaded: Some(downloaded),
+            download_total,
+            percent,
+            ..stage
+        });
+    }
     // Flatpak's non-terminal output reports progress for one component at a time.
     for (verb, stage, explanation) in [
         (
@@ -557,6 +628,11 @@ fn describe_progress(line: &str) -> Option<Progress> {
             "Refreshing Flatpak state",
             "Finishing the installation",
             "Checking that the app is available to open.",
+        ),
+        (
+            "Verifying AppImage download",
+            "Verifying AppImage download",
+            "Checking the package architecture and how it can run on this system.",
         ),
         (
             "Checking AppImage updates",
@@ -681,6 +757,7 @@ fn flatpak_items_from_history(value: &serde_json::Value) -> Vec<FlatpakOperation
 
 #[derive(Default)]
 struct ProgressTracker {
+    flatpak_transfer: Option<Progress>,
     ostree_chunk_count: Option<u32>,
     ostree_download_total: Option<u64>,
     ostree_downloaded: u64,
@@ -723,7 +800,22 @@ fn describe_progress_with_tracker(line: &str, tracker: &mut ProgressTracker) -> 
             });
         }
     }
-    describe_progress(line)
+    let mut progress = describe_progress(line)?;
+    if progress.stage == "Downloading Flatpak" {
+        tracker.flatpak_transfer = Some(progress);
+    } else if matches!(
+        progress.stage,
+        "Installing Flatpak components" | "Updating Flatpak components"
+    ) {
+        if let Some(transfer) = tracker.flatpak_transfer.take() {
+            progress.downloaded = transfer.downloaded;
+            progress.download_total = transfer.download_total;
+            progress.percent = progress.percent.or(transfer.percent);
+        }
+    } else {
+        tracker.flatpak_transfer = None;
+    }
+    Some(progress)
 }
 
 fn ostree_chunk_download_total(line: &str) -> Option<(u32, u64)> {
@@ -916,27 +1008,32 @@ pub(super) fn cancel_queued(title: &str) {
 pub(super) fn panel() -> gtk::Box {
     ensure_history_loaded();
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    let background = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    background.add_css_class("packlift-update-section");
-    let title = tr("Automatic system updates");
-    background.append(&operation_title_label(title));
-    let background_card = RunningCard::new(&background, title);
-    panel.append(&background);
+    let cards = SOURCES.map(|source| {
+        let background = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        background.add_css_class("packlift-update-section");
+        let title = source.auto_title();
+        background.append(&operation_heading(title));
+        let card = RunningCard::new(&background, title);
+        panel.append(&background);
+        (background.downgrade(), card)
+    });
     let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
     panel.append(&list);
     let mut layout = None;
     let mut running = None;
     let weak = list.downgrade();
-    let background = background.downgrade();
+
     let refresh = move || {
         let Some(list) = weak.upgrade() else {
             return;
         };
-        let progress = BACKGROUND_SYSTEM_PROGRESS.with(Cell::get);
-        if let Some(background) = background.upgrade() {
-            background.set_visible(progress.is_some());
-            if let Some(progress) = progress {
-                background_card.update(progress, &[]);
+        let progress = BACKGROUND_PROGRESS.with(Cell::get);
+        for ((widget, card), current) in cards.iter().zip(progress) {
+            if let Some(widget) = widget.upgrade() {
+                widget.set_visible(current.is_some());
+                if let Some(current) = current {
+                    card.update(current, &[]);
+                }
             }
         }
         HISTORY.with_borrow(|history| {
@@ -956,7 +1053,7 @@ pub(super) fn panel() -> gtk::Box {
                 running = rebuild(&list, &entries);
                 layout = Some(next);
             }
-            list.set_visible(progress.is_none() || !entries.is_empty());
+            list.set_visible(progress.iter().all(Option::is_none) || !entries.is_empty());
             if let (Some(widgets), Some(entry)) = (
                 &running,
                 entries.iter().find(|entry| entry.phase == Phase::Running),
@@ -1105,7 +1202,7 @@ fn rebuild(list: &gtk::Box, entries: &[&Operation]) -> Option<RunningCard> {
     for entry in entries {
         let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
         card.add_css_class("packlift-update-section");
-        card.append(&operation_title_label(&entry.title));
+        card.append(&operation_heading(&entry.title));
         match entry.phase {
             Phase::Running => {
                 running = Some(RunningCard::new(&card, &entry.title));
@@ -1198,6 +1295,15 @@ fn append_finished_at(card: &gtk::Box, entry: &Operation) {
     ));
 }
 
+fn operation_heading(title: &str) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    if title == Source::System.auto_title() || title == tr("Updating system") {
+        row.append(&crate::updates_ui::distribution_icon(32));
+    }
+    row.append(&operation_title_label(title));
+    row
+}
+
 fn operation_title_label(title: &str) -> gtk::Label {
     let label = home_label(title, "heading");
     label.set_hexpand(true);
@@ -1221,7 +1327,7 @@ pub(super) fn active_count() -> usize {
             .iter()
             .filter(|entry| matches!(entry.phase, Phase::Running | Phase::Queued))
             .count()
-    }) + usize::from(background_system_update_running())
+    }) + BACKGROUND_PROGRESS.with(|state| state.get().iter().flatten().count())
 }
 
 pub(super) fn attach_button(header: &adw::HeaderBar) {
@@ -1322,6 +1428,32 @@ mod tests {
             (Some(1_610_612_736), Some(2_147_483_648))
         );
         assert_eq!(describe_progress("Downloading unrelated data: 12 GB"), None);
+    }
+
+    #[test]
+    fn live_downloads_show_bytes_and_background_totals() {
+        let app = describe_progress("AppImage download: 500000000 B/2000000000 B").unwrap();
+        assert_eq!(app.percent, Some(25));
+        assert_eq!(app.download_total, Some(2_000_000_000));
+        assert_eq!(
+            describe_progress("AppImage download: 800 B")
+                .unwrap()
+                .percent,
+            None
+        );
+        let flatpak = describe_progress("1. ↓ org.test.App stable 1.2 GB / 2.4 GB").unwrap();
+        assert_eq!(flatpak.downloaded, Some(1_200_000_000));
+        assert_eq!(flatpak.percent, Some(50));
+        let mut tracker = ProgressTracker::default();
+        describe_progress_with_tracker("1. | org.test.App stable 1.2 GB / 2.4 GB", &mut tracker);
+        let installing =
+            describe_progress_with_tracker("Installing 1/2… ███ 49% 10 MB/s", &mut tracker)
+                .unwrap();
+        assert_eq!(installing.download_total, Some(2_400_000_000));
+        assert_eq!(installing.percent, Some(49));
+        let snapshot = progress_snapshot(r#"["Receiving objects:",null,40,400,1000]"#).unwrap();
+        assert_eq!(snapshot.downloaded, Some(400));
+        assert_eq!(snapshot.percent, Some(40));
     }
 
     #[test]
@@ -1492,27 +1624,27 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("packlift-system-progress-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
-        let lock = open_system_progress_lock(&root).unwrap();
-        assert_eq!(read_background_system_progress(&root), None);
+        let lock = open_progress_lock(&progress_path(&root, Source::System)).unwrap();
+        assert_eq!(read_background_progress(&root, Source::System), None);
         FileExt::try_lock_exclusive(&lock).unwrap();
         assert_eq!(
-            read_background_system_progress(&root),
+            read_background_progress(&root, Source::System),
             Some(Progress::PREPARING)
         );
         fs::write(root.join("system-update.progress"), "Percentage: 42").unwrap();
-        let progress = read_background_system_progress(&root).unwrap();
+        let progress = read_background_progress(&root, Source::System).unwrap();
         assert_eq!(progress.percent, Some(42));
         crate::with_gtk_test(move || {
-            BACKGROUND_SYSTEM_PROGRESS.with(|state| state.set(Some(progress)));
+            BACKGROUND_PROGRESS.with(|state| state.set([Some(progress), None, None]));
             let operations = panel();
             assert!(operations.first_child().unwrap().is_visible());
             assert!(active_count() > 0);
-            BACKGROUND_SYSTEM_PROGRESS.with(|state| state.set(None));
+            BACKGROUND_PROGRESS.with(|state| state.set([None; 3]));
             notify();
             assert!(!operations.first_child().unwrap().is_visible());
         });
         drop(lock);
-        assert_eq!(read_background_system_progress(&root), None);
+        assert_eq!(read_background_progress(&root, Source::System), None);
         fs::remove_dir_all(root).unwrap();
     }
 

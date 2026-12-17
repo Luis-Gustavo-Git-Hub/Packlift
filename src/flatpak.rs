@@ -154,7 +154,7 @@ pub fn install_updates(
         };
         runner.write(&flatpak_update_items_log(&group.refs));
         runner.write(&format!("{stage} ({})", group.origin));
-        runner.run(args, false, true, true).map(|_| ())
+        runner.run_flatpak_transaction(args).map(|_| ())
     })
 }
 

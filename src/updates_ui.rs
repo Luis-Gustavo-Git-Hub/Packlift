@@ -26,7 +26,7 @@ use packlift::{
 use crate::{home_label, i18n::tr, operations_ui, text_button};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Source {
+pub(super) enum Source {
     System,
     Flatpaks,
     AppImages,
@@ -333,7 +333,7 @@ thread_local! {
     static AUTO_UPDATE_TIMER_STARTED: Cell<bool> = const { Cell::new(false) };
     static AUTO_CHECK_TIMER_STARTED: Cell<bool> = const { Cell::new(false) };
     static BACKGROUND_MODE_STARTED: Cell<bool> = const { Cell::new(false) };
-    static BACKGROUND_SYSTEM_CHECK_RUNNING: Cell<bool> = const { Cell::new(false) };
+    static BACKGROUND_CHECK_RUNNING: Cell<bool> = const { Cell::new(false) };
     static AUTO_RETRY: RefCell<BTreeMap<Source, Instant>> = const { RefCell::new(BTreeMap::new()) };
     static CHECKS: RefCell<BTreeMap<Source, CheckState>> = const { RefCell::new(BTreeMap::new()) };
     static UPDATE_SECTIONS: RefCell<Vec<std::rc::Weak<Section>>> = const { RefCell::new(Vec::new()) };
@@ -441,22 +441,48 @@ pub(super) fn ensure_background_autostart() {
     write_autostart_entry(enabled);
 }
 
-fn start_background_system_check(app: &gtk::Application) {
+fn background_check_due(source: Source, state: &serde_json::Value, now: u64) -> bool {
+    let (days, last) = schedule_from_state(source, state);
+    let checked = state[check_key(source)].as_u64().unwrap_or(0);
+    // A due installation already performs its own check.
+    days > 0
+        && !schedule_is_due(source, days, last, now)
+        && (checked == 0 || checked > now || now - checked >= 30 * 60)
+}
+
+fn start_background_checks() {
     if !automatic_updates_can_use_network()
         || running_on_battery()
-        || operations_ui::has_active_title(tr("Updating system"))
-        || BACKGROUND_SYSTEM_CHECK_RUNNING.with(|running| running.replace(true))
+        || operations_ui::active_count() > 0
+        || BACKGROUND_CHECK_RUNNING.with(Cell::get)
     {
         return;
     }
-    let app = app.downgrade();
+    let state = update_state();
+    let now = now_epoch();
+    let sources = [Source::System, Source::Flatpaks, Source::AppImages]
+        .into_iter()
+        .filter(|&source| {
+            (source == Source::AppImages || host_access_available())
+                && background_check_due(source, &state, now)
+        })
+        .collect::<Vec<_>>();
+    if sources.is_empty() {
+        return;
+    }
+    BACKGROUND_CHECK_RUNNING.with(|running| running.set(true));
     glib::MainContext::default().spawn_local(async move {
-        let _ = gio::spawn_blocking(|| check(Source::System)).await;
-        record_last_check(Source::System, now_epoch());
-        BACKGROUND_SYSTEM_CHECK_RUNNING.with(|running| running.set(false));
-        if let Some(app) = app.upgrade() {
-            schedule_due_updates(&app);
+        for source in sources {
+            if !automatic_updates_can_use_network() || operations_ui::active_count() > 0 {
+                break;
+            }
+            if let Ok(Ok(result)) = gio::spawn_blocking(move || check(source)).await {
+                if result.failed_remotes.is_empty() {
+                    record_last_check(source, now_epoch());
+                }
+            }
         }
+        BACKGROUND_CHECK_RUNNING.with(|running| running.set(false));
     });
 }
 
@@ -470,10 +496,10 @@ pub(super) fn run_background(app: &adw::Application) {
     migrate_schedule();
     let app = app.upcast_ref::<gtk::Application>().downgrade();
     if let Some(app) = app.upgrade() {
-        start_background_system_check(&app);
         schedule_due_updates(&app);
+        start_background_checks();
     }
-    let schedule_app = app.clone();
+    let schedule_app = app;
     glib::timeout_add_seconds_local(60, move || {
         let Some(app) = schedule_app.upgrade() else {
             return glib::ControlFlow::Break;
@@ -481,12 +507,8 @@ pub(super) fn run_background(app: &adw::Application) {
         schedule_due_updates(&app);
         glib::ControlFlow::Continue
     });
-    let check_app = app;
-    glib::timeout_add_seconds_local(30 * 60, move || {
-        let Some(app) = check_app.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        start_background_system_check(&app);
+    glib::timeout_add_seconds_local(5 * 60, || {
+        start_background_checks();
         glib::ControlFlow::Continue
     });
 }
@@ -500,7 +522,7 @@ impl Source {
         }
     }
 
-    fn auto_title(self) -> &'static str {
+    pub(super) fn auto_title(self) -> &'static str {
         match self {
             Self::System => tr("Automatic system updates"),
             Self::Flatpaks => tr("Automatic Flatpak updates"),
@@ -835,6 +857,27 @@ fn refresh_visible_sections() {
     }
 }
 
+pub(super) fn distribution_icon(size: i32) -> gtk::Image {
+    let image = gtk::Image::from_icon_name("computer-symbolic");
+    image.set_pixel_size(size);
+    let weak = image.downgrade();
+    glib::MainContext::default().spawn_local(async move {
+        if let Ok((name, icon)) = gio::spawn_blocking(distribution_identity).await {
+            if let Some(image) = weak.upgrade() {
+                image.set_tooltip_text(Some(&name));
+                let theme = gtk::IconTheme::for_display(&image.display());
+                if let Some(icon) = [icon.as_str(), "distributor-logo", "computer-symbolic"]
+                    .into_iter()
+                    .find(|icon| theme.has_icon(icon))
+                {
+                    image.set_icon_name(Some(icon));
+                }
+            }
+        }
+    });
+    image
+}
+
 fn distribution_identity() -> (String, String) {
     let result = Runner::new(None, Arc::new(|_| {}))
         .and_then(|runner| runner.capture(&command(&["cat", "/etc/os-release"]), false));
@@ -940,22 +983,25 @@ fn rpm_ostree_reports_no_upgrade(line: &str) -> bool {
 }
 
 fn apply_due_update(source: Source, log: LogHandler, background: bool) -> Result<()> {
+    if background {
+        return operations_ui::publish_background_update(source, log, |log| {
+            apply_due_update(source, log, false)
+        });
+    }
     match source {
         Source::System => {
-            if background {
-                operations_ui::publish_background_system_update(log, |log| {
-                    update_system(log, true)
-                })?;
-            } else {
-                update_system(log, true)?;
-            }
+            update_system(log, true)?;
         }
         Source::Flatpaks => apply_automatic_flatpaks(log)?,
         Source::AppImages => {
             let runner = Runner::new(None, log.clone())?;
             let available = check_appimages(&runner)?;
+            record_last_check(source, now_epoch());
             if available.available {
                 apply_with_mode(&available.backend, log, true)?;
+            }
+            if !available.failed_remotes.is_empty() {
+                return Err(PackliftError::Message(available.failed_remotes.join("\n")));
             }
         }
     }
@@ -987,12 +1033,11 @@ fn schedule_due_updates(app: &gtk::Application) {
     }
     let battery = running_on_battery();
     for source in [Source::Flatpaks, Source::System, Source::AppImages] {
-        if battery && source != Source::Flatpaks {
+        if operations_ui::background_running(source) || (battery && source != Source::Flatpaks) {
             continue;
         }
         if source == Source::System
-            && (BACKGROUND_SYSTEM_CHECK_RUNNING.with(Cell::get)
-                || operations_ui::background_system_update_running()
+            && (BACKGROUND_CHECK_RUNNING.with(Cell::get)
                 || operations_ui::has_active_title(tr("Updating system")))
         {
             continue;
@@ -1019,7 +1064,7 @@ fn schedule_due_updates(app: &gtk::Application) {
         {
             continue;
         }
-        let retry = if source == Source::Flatpaks {
+        let retry = if source != Source::System {
             FLATPAK_RETRY_SECONDS
         } else {
             60 * 60
@@ -1110,6 +1155,7 @@ fn direct_version_matches(record: &serde_json::Value, source: &str, version: &st
 
 fn check_appimages(runner: &Runner) -> Result<Available> {
     use packlift::system::Registry;
+    runner.write("Checking AppImage updates");
     let updater = appimage_updater(runner);
     let data = packlift_data_dir();
     let registry = Registry::new(&data)?;
@@ -1337,6 +1383,7 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
         Backend::AppImages(updater, paths) => {
             let registry = packlift::system::Registry::new(&runner.data)?;
             let records = registry.apps()?;
+            let mut deferred = false;
             for target in paths {
                 let current = records
                     .iter()
@@ -1364,6 +1411,7 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
                 let host_app = app["sandbox_only"] != true;
                 if appimage_in_use(&runner, &target.path, host_app)? {
                     if noninteractive {
+                        deferred = true;
                         runner.write("Skipping a running AppImage");
                         continue;
                     }
@@ -1415,6 +1463,7 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
                 )?;
                 if applied {
                     let mut record = app.clone();
+                    record["appimage_icon_quality_version"] = serde_json::Value::Null;
                     record["appimage_direct_version"] = target.download.as_ref().map_or(
                         serde_json::Value::Null,
                         |download| serde_json::json!({"source": target.source, "version": download.version}),
@@ -1422,10 +1471,14 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
                     registry.save(&record)?;
                     clear_appimage_hold(&target.path)?;
                 } else if noninteractive {
+                    deferred = true;
                     runner.write("Skipping an AppImage opened during the update");
                 } else {
                     return Err(close_running_appimage());
                 }
+            }
+            if deferred {
+                return Err(close_running_appimage());
             }
         }
     }
@@ -1955,17 +2008,19 @@ impl Section {
             };
             section.start_update(&app);
         });
-        if source == Source::System {
+        {
             let weak = Rc::downgrade(&section);
-            let background = Cell::new(operations_ui::background_system_update_running());
+            let background = Cell::new(operations_ui::background_running(source));
             operations_ui::observe(&section.update, move || {
                 if let Some(section) = weak.upgrade() {
-                    section
-                        .update
-                        .set_sensitive(!section.busy.get() && !system_update_running());
-                    let running = operations_ui::background_system_update_running();
+                    let running = operations_ui::background_running(source);
+                    section.update.set_sensitive(
+                        !section.busy.get()
+                            && !running
+                            && (source != Source::System || !system_update_running()),
+                    );
                     if background.replace(running) && !running {
-                        invalidate_check(Source::System);
+                        invalidate_check(source);
                         section.refresh();
                     }
                 }
@@ -2173,7 +2228,7 @@ impl Section {
         };
         if operations_ui::has_active_title(title)
             || operations_ui::has_active_title(self.source.auto_title())
-            || (self.source == Source::System && operations_ui::background_system_update_running())
+            || operations_ui::background_running(self.source)
         {
             return;
         }
@@ -2266,7 +2321,7 @@ impl Section {
 }
 
 fn system_update_running() -> bool {
-    operations_ui::background_system_update_running()
+    operations_ui::background_running(Source::System)
         || operations_ui::has_active_title(tr("Updating system"))
         || operations_ui::has_active_title(tr("Restarting system"))
         || operations_ui::has_active_title(Source::System.auto_title())
@@ -2287,6 +2342,9 @@ fn automatic_preferences(source: Source) -> gtk::Box {
         .title(automatic_title)
         .subtitle(helper)
         .build();
+    if source == Source::System {
+        row.add_prefix(&distribution_icon(32));
+    }
     let frequency = gtk::DropDown::from_strings(&[tr("Daily"), tr("Weekly"), tr("Monthly")]);
     frequency.set_valign(gtk::Align::Center);
     frequency.update_property(&[gtk::accessible::Property::Label(tr(
@@ -2546,7 +2604,7 @@ pub(super) fn attach(
     );
     let sections = [system, flatpaks, appimages];
     register_update_sections(&sections);
-    operations_ui::watch_background_system_update();
+    operations_ui::watch_background_updates();
     ensure_auto_check_timer();
     let scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -2599,6 +2657,24 @@ pub(super) fn attach(
 #[cfg(test)]
 mod flatpak_update_tests {
     use super::*;
+
+    #[test]
+    fn background_checks_respect_frequency_and_skip_due_installations() {
+        let now = 100_000;
+        for source in [Source::System, Source::Flatpaks, Source::AppImages] {
+            let (interval, last) = source.schedule_keys();
+            let mut state = serde_json::json!({});
+            state[interval] = serde_json::json!(1);
+            assert!(!background_check_due(source, &state, now));
+            state[last] = serde_json::json!(now);
+            assert!(background_check_due(source, &state, now));
+            state[check_key(source)] = serde_json::json!(now);
+            assert!(!background_check_due(source, &state, now + 1799));
+            assert!(background_check_due(source, &state, now + 1800));
+            state[interval] = serde_json::json!(0);
+            assert!(!background_check_due(source, &state, now + 1800));
+        }
+    }
 
     #[test]
     fn rpm_ostree_no_upgrade_message_is_detected_as_a_noop() {

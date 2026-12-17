@@ -87,6 +87,7 @@ fn release_parts(source: &str) -> Option<(&str, &str, &str, &str)> {
 pub struct DirectDownload {
     pub url: String,
     pub version: String,
+    pub size: Option<u64>,
     pub checksum: Option<String>,
     pub checksum_url: Option<String>,
     pub condition: Option<String>,
@@ -181,6 +182,7 @@ fn ftp_static_version(source: &str, headers: &str) -> Result<DirectDownload> {
     };
     Ok(DirectDownload {
         url: source.into(),
+        size: Some(size),
         version: format!("ftp:{modified}:{size}"),
         checksum: None,
         checksum_url: None,
@@ -189,10 +191,12 @@ fn ftp_static_version(source: &str, headers: &str) -> Result<DirectDownload> {
 }
 
 fn static_version(source: &str, headers: &str) -> Result<DirectDownload> {
+    let mut size = None;
     let mut etag = None;
     let mut modified = None;
     for line in headers.lines() {
         if line.starts_with("HTTP/") {
+            size = None;
             etag = None;
             modified = None;
         }
@@ -201,7 +205,9 @@ fn static_version(source: &str, headers: &str) -> Result<DirectDownload> {
             if value.is_empty() || value.contains(char::is_control) {
                 continue;
             }
-            if name.eq_ignore_ascii_case("etag") {
+            if name.eq_ignore_ascii_case("content-length") {
+                size = value.parse().ok();
+            } else if name.eq_ignore_ascii_case("etag") {
                 etag = Some(value);
             } else if name.eq_ignore_ascii_case("last-modified") {
                 modified = Some(value);
@@ -224,6 +230,7 @@ fn static_version(source: &str, headers: &str) -> Result<DirectDownload> {
     Ok(DirectDownload {
         url: source.into(),
         version,
+        size,
         checksum: None,
         checksum_url: None,
         condition,
@@ -292,6 +299,7 @@ fn select_release(release: Value, kind: &str, pattern: &str) -> Result<DirectDow
         .and_then(asset_url);
     Ok(DirectDownload {
         version: tag.into(),
+        size: asset["size"].as_u64(),
         url,
         checksum,
         checksum_url,
@@ -322,7 +330,36 @@ pub fn download_direct(runner: &Runner, release: &DirectDownload, target: &Path)
         "--".into(),
         release.url.clone(),
     ]);
-    runner.run(&args, local_curl(runner), true, true)?;
+    let report = |bytes| {
+        let total = release
+            .size
+            .map_or_else(String::new, |size| format!("/{size} B"));
+        runner.write(&format!("AppImage download: {bytes} B{total}"));
+    };
+    report(0);
+    std::thread::scope(|scope| {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let report = &report;
+        scope.spawn(move || {
+            let mut last = 0;
+            while matches!(
+                stopped.recv_timeout(std::time::Duration::from_millis(350)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                if let Ok(info) = fs::metadata(target) {
+                    if info.len() != last {
+                        last = info.len();
+                        report(last);
+                    }
+                }
+            }
+        });
+        let result = runner.run(&args, local_curl(runner), true, true);
+        drop(stop);
+        result
+    })?;
+    report(fs::metadata(target)?.len());
+    runner.write("Verifying AppImage download");
     let checksum = match (&release.checksum, &release.checksum_url) {
         (Some(value), _) => Some(value.clone()),
         (None, Some(url)) => {
@@ -385,6 +422,26 @@ mod tests {
         ] {
             assert!(!direct_appimage_source(source));
         }
+    }
+
+    #[test]
+    fn appimage_size_comes_only_from_the_final_response() {
+        let headers = "HTTP/2 302\nContent-Length: 45\nHTTP/2 200\nETag: v2\n";
+        assert_eq!(
+            static_version("https://example.org/a.AppImage", headers)
+                .unwrap()
+                .size,
+            None
+        );
+        assert_eq!(
+            static_version(
+                "https://example.org/a.AppImage",
+                &format!("{headers}content-length: 2345678910")
+            )
+            .unwrap()
+            .size,
+            Some(2345678910)
+        );
     }
 
     #[test]

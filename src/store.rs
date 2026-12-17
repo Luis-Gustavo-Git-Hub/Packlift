@@ -331,21 +331,16 @@ pub fn install_addon(runner: &Runner, addon: &Addon) -> Result<()> {
             "The selected Flatpak repository changed. Open the store again.".into(),
         ));
     }
-    runner.run(
-        &[
-            "flatpak".into(),
-            "install".into(),
-            addon.remote.destination.flag().into(),
-            "--runtime".into(),
-            "--assumeyes".into(),
-            "--".into(),
-            addon.remote.name.clone(),
-            addon.reference.clone(),
-        ],
-        false,
-        true,
-        true,
-    )?;
+    runner.run_flatpak_transaction(&[
+        "flatpak".into(),
+        "install".into(),
+        addon.remote.destination.flag().into(),
+        "--runtime".into(),
+        "--assumeyes".into(),
+        "--".into(),
+        addon.remote.name.clone(),
+        addon.reference.clone(),
+    ])?;
     Ok(())
 }
 
