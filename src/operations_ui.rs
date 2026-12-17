@@ -1068,6 +1068,36 @@ pub(super) fn panel() -> gtk::Box {
     panel
 }
 
+pub(super) fn update_progress(source: Source) -> gtk::Box {
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 7);
+    let card = RunningCard::new(&container, source.auto_title());
+    let weak = container.downgrade();
+    let refresh = move || {
+        let Some(container) = weak.upgrade() else {
+            return;
+        };
+        let local = HISTORY.with_borrow(|history| {
+            history
+                .iter()
+                .find(|entry| {
+                    entry.phase == Phase::Running
+                        && (entry.title == source.auto_title()
+                            || entry.title == source.manual_title())
+                })
+                .map(|entry| entry.progress)
+        });
+        let progress =
+            local.or_else(|| BACKGROUND_PROGRESS.with(|state| state.get()[source as usize]));
+        container.set_visible(progress.is_some());
+        if let Some(progress) = progress {
+            card.update(progress, &[]);
+        }
+    };
+    refresh();
+    observe(&container, refresh);
+    container
+}
+
 pub(super) fn track(slot: &gtk::Box, id: u64, title: &str) {
     let container = gtk::Box::new(gtk::Orientation::Vertical, 7);
     let card = RunningCard::new(&container, title);
@@ -1620,6 +1650,20 @@ mod tests {
     }
 
     #[test]
+    fn automatic_system_updates_have_a_distribution_icon() {
+        crate::with_gtk_test(|| {
+            let heading = operation_heading(Source::System.auto_title());
+            let image = heading
+                .first_child()
+                .unwrap()
+                .downcast::<gtk::Image>()
+                .unwrap();
+            assert_eq!(image.pixel_size(), 32);
+            assert!(image.icon_name().is_some());
+        });
+    }
+
+    #[test]
     fn background_system_update_is_visible_only_while_the_worker_holds_its_lock() {
         let root =
             std::env::temp_dir().join(format!("packlift-system-progress-{}", std::process::id()));
@@ -1636,12 +1680,15 @@ mod tests {
         assert_eq!(progress.percent, Some(42));
         crate::with_gtk_test(move || {
             BACKGROUND_PROGRESS.with(|state| state.set([Some(progress), None, None]));
+            let inline = update_progress(Source::System);
+            assert!(inline.is_visible());
             let operations = panel();
             assert!(operations.first_child().unwrap().is_visible());
             assert!(active_count() > 0);
             BACKGROUND_PROGRESS.with(|state| state.set([None; 3]));
             notify();
             assert!(!operations.first_child().unwrap().is_visible());
+            assert!(!inline.is_visible());
         });
         drop(lock);
         assert_eq!(read_background_progress(&root, Source::System), None);

@@ -476,11 +476,21 @@ fn start_background_checks() {
             if !automatic_updates_can_use_network() || operations_ui::active_count() > 0 {
                 break;
             }
-            if let Ok(Ok(result)) = gio::spawn_blocking(move || check(source)).await {
-                if result.failed_remotes.is_empty() {
+            crate::tray::set_update_status(source, tr("Checking for updates…"));
+            let status = match gio::spawn_blocking(move || check(source)).await {
+                Ok(Ok(result)) if result.failed_remotes.is_empty() => {
                     record_last_check(source, now_epoch());
+                    if result.reboot_required {
+                        tr("System restart required")
+                    } else if result.available {
+                        tr("Updates available")
+                    } else {
+                        tr("Up to date")
+                    }
                 }
-            }
+                _ => tr("Could not check for updates. See the Packlift log."),
+            };
+            crate::tray::set_update_status(source, status);
         }
         BACKGROUND_CHECK_RUNNING.with(|running| running.set(false));
     });
@@ -499,9 +509,8 @@ pub(super) fn run_background(app: &adw::Application) {
         schedule_due_updates(&app);
         start_background_checks();
     }
-    let schedule_app = app;
     glib::timeout_add_seconds_local(60, move || {
-        let Some(app) = schedule_app.upgrade() else {
+        let Some(app) = app.upgrade() else {
             return glib::ControlFlow::Break;
         };
         schedule_due_updates(&app);
@@ -519,6 +528,14 @@ impl Source {
             Self::System => ("system_interval_days", "system_last_auto_update"),
             Self::Flatpaks => ("flatpak_interval_days", "flatpak_last_installed_update"),
             Self::AppImages => ("interval_days", "last_auto_update"),
+        }
+    }
+
+    pub(super) fn manual_title(self) -> &'static str {
+        match self {
+            Source::System => tr("Updating system"),
+            Source::Flatpaks => tr("Updating Flatpaks"),
+            Source::AppImages => tr("Updating AppImages"),
         }
     }
 
@@ -1084,6 +1101,16 @@ fn schedule_due_updates(app: &gtk::Application) {
             title,
             move |log| apply_due_update(source, log, background).map(|_| None),
             move |result| {
+                if background {
+                    crate::tray::set_update_status(
+                        source,
+                        if result.is_ok() {
+                            tr("Completed")
+                        } else {
+                            tr("Failed")
+                        },
+                    );
+                }
                 if source != Source::Flatpaks && result.is_ok() {
                     mark_update_installed(source);
                 }
@@ -1984,6 +2011,7 @@ impl Section {
         update.set_visible(false);
         group.append(&last_checked);
         group.append(&update);
+        group.append(&operations_ui::update_progress(source));
         group.append(&automatic_preferences(source));
         panel.append(&group);
         let section = Rc::new(Self {
@@ -2043,7 +2071,16 @@ impl Section {
         let (cached, should_check) = CHECKS.with_borrow_mut(|checks| {
             let state = checks.entry(source).or_default();
             if let Some((time, result, checked_at)) = &state.cached {
-                if time.elapsed() < Duration::from_secs(29 * 60) {
+                let lifetime = if result
+                    .as_ref()
+                    .as_ref()
+                    .is_ok_and(|available| available.failed_remotes.is_empty())
+                {
+                    29 * 60
+                } else {
+                    60
+                };
+                if time.elapsed() < Duration::from_secs(lifetime) {
                     return (Some((result.clone(), checked_at.clone())), false);
                 }
             }
@@ -2077,7 +2114,14 @@ impl Section {
                     }
                     return;
                 }
-                let checked_at = record_last_check(source, now_epoch());
+                let checked_at = if result
+                    .as_ref()
+                    .is_ok_and(|available| available.failed_remotes.is_empty())
+                {
+                    record_last_check(source, now_epoch())
+                } else {
+                    last_check_time(source)
+                };
                 let result = Rc::new(result);
                 CHECKS.with_borrow_mut(|checks| {
                     checks.entry(source).or_default().cached =
@@ -2221,11 +2265,7 @@ impl Section {
             self.start_reboot(app);
             return;
         }
-        let title = match self.source {
-            Source::System => tr("Updating system"),
-            Source::Flatpaks => tr("Updating Flatpaks"),
-            Source::AppImages => tr("Updating AppImages"),
-        };
+        let title = self.source.manual_title();
         if operations_ui::has_active_title(title)
             || operations_ui::has_active_title(self.source.auto_title())
             || operations_ui::background_running(self.source)
