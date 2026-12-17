@@ -3,7 +3,7 @@ use std::{
     collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque},
     hash::BuildHasher,
     rc::Rc,
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
@@ -23,39 +23,13 @@ type StoreChoice = (Remote, CatalogApp);
 
 const MAX_DISCOVERY_REQUESTS: usize = 3;
 const SEARCH_DEBOUNCE_MS: u32 = 200;
-static DISCOVERY_REQUESTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
-
-struct DiscoveryRequestGuard;
-
-impl DiscoveryRequestGuard {
-    fn acquire() -> Self {
-        let (active, available) =
-            DISCOVERY_REQUESTS.get_or_init(|| (Mutex::new(0), Condvar::new()));
-        let mut active = active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *active >= MAX_DISCOVERY_REQUESTS {
-            active = available
-                .wait(active)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        *active += 1;
-        Self
-    }
-}
-
-impl Drop for DiscoveryRequestGuard {
-    fn drop(&mut self) {
-        let (active, available) = DISCOVERY_REQUESTS
-            .get()
-            .expect("discovery request gate is initialized before acquiring a permit");
-        let mut active = active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *active = active.saturating_sub(1);
-        available.notify_one();
-    }
-}
+// Queue waiting work outside GIO's blocking pool so category requests never
+// occupy workers needed for the initial catalog and its visible icons.
+static DISCOVERY_POOL: LazyLock<glib::ThreadPool> = LazyLock::new(|| {
+    glib::ThreadPool::shared(Some(MAX_DISCOVERY_REQUESTS as u32)).expect("create discovery pool")
+});
+static ICON_POOL: LazyLock<glib::ThreadPool> =
+    LazyLock::new(|| glib::ThreadPool::shared(Some(6)).expect("create icon pool"));
 
 struct StoreView {
     window: glib::WeakRef<adw::ApplicationWindow>,
@@ -447,7 +421,14 @@ fn create_store(app: &adw::Application, window: &adw::ApplicationWindow) -> Stor
     toolbar.connect_destroy(move |_| {
         let _ = &keep_alive;
     });
-    view.build_categories();
+    let weak = Rc::downgrade(&view);
+    view.categories.connect_map(move |categories| {
+        if categories.first_child().is_none() {
+            if let Some(view) = weak.upgrade() {
+                view.build_categories();
+            }
+        }
+    });
     view.load_remotes();
     StoreSession {
         window: window.downgrade(),
@@ -708,12 +689,21 @@ impl StoreView {
                         } else {
                             None
                         };
+                        let first_icons = results
+                            .apps
+                            .iter()
+                            .take(12)
+                            .filter_map(|(_, app)| Some((app.icon.clone()?, app.id.clone())))
+                            .collect();
                         for (remote, app) in results.apps {
                             if featured_id.as_deref() != Some(app.id.as_str()) {
                                 let color = view.page_colors.borrow()[&app.id];
                                 view.list
                                     .append(&app_card(&view.window, remote, app, color));
                             }
+                        }
+                        if explore && !keep_position {
+                            view.reveal_first_page(generation, first_icons);
                         }
                     }
                     Err(error) => {
@@ -724,6 +714,31 @@ impl StoreView {
                 }
             },
         );
+    }
+
+    fn reveal_first_page(self: &Rc<Self>, generation: u64, keys: Vec<IconKey>) {
+        let pending = move || {
+            ICONS.with_borrow(|icons| keys.iter().any(|key| icons.pending.contains_key(key)))
+        };
+        if !pending() {
+            return;
+        }
+        show_store_loading(&self.loading_screen, &self.scroll, true);
+        let view = Rc::downgrade(self);
+        let start = Instant::now();
+        glib::timeout_add_local(Duration::from_millis(40), move || {
+            let Some(view) = view.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if view.search_generation.get() != generation || view.busy.get() {
+                return glib::ControlFlow::Break;
+            }
+            if pending() && start.elapsed() < Duration::from_millis(1000) {
+                return glib::ControlFlow::Continue;
+            }
+            show_store_loading(&view.loading_screen, &view.scroll, false);
+            glib::ControlFlow::Break
+        });
     }
 
     fn clear_results(&self) {
@@ -803,6 +818,7 @@ impl StoreView {
         {
             let section = gtk::Box::new(gtk::Orientation::Vertical, 12);
             self.categories.append(&section);
+            section.set_visible(false);
             section.append(&home_label(tr(label), "title-2"));
             if key == "daily" {
                 load_daily_feature(&section, window, &remote);
@@ -837,6 +853,7 @@ impl StoreView {
                     let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
                     games.add_titled(&panel, Some(id), tr(title));
                     load_discovery_grid(
+                        &section,
                         &panel,
                         window,
                         &remote,
@@ -852,6 +869,7 @@ impl StoreView {
                 let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
                 section.append(&panel);
                 load_discovery_grid(
+                    &section,
                     &panel,
                     window,
                     &remote,
@@ -1056,6 +1074,7 @@ fn store_category_tile(
 }
 
 fn load_discovery_grid(
+    section: &gtk::Box,
     panel: &gtk::Box,
     window: &glib::WeakRef<adw::ApplicationWindow>,
     remote: &Remote,
@@ -1077,11 +1096,9 @@ fn load_discovery_grid(
         }
     });
     load_discovery_preview(
+        section,
         panel,
-        move || {
-            let _permit = DiscoveryRequestGuard::acquire();
-            Ok(store::discovery_page(&worker()?, collection, 1)?.apps)
-        },
+        move || Ok(store::discovery_page(&worker()?, collection, 1)?.apps),
         move |apps| {
             let tiles = discovery_grid();
             let featured = collection == "mobile"
@@ -1118,11 +1135,15 @@ fn load_discovery_grid(
 }
 
 fn load_discovery_preview<T: Send + 'static>(
+    section: &gtk::Box,
     panel: &gtk::Box,
     fetch: impl Fn() -> crate::Result<T> + Send + Sync + 'static,
     render: impl Fn(T) -> Option<gtk::Widget> + 'static,
     more: Option<gtk::Button>,
 ) {
+    panel.set_visible(false);
+    let section = section.downgrade();
+    let panel_widget = panel.downgrade();
     let preview = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let status = home_label(tr("Loading apps…"), "dim-label");
     let retry = text_button(tr("Try again"));
@@ -1137,6 +1158,7 @@ fn load_discovery_preview<T: Send + 'static>(
     let more = more.map(|button| button.downgrade());
     let busy = Rc::new(Cell::new(false));
     let settled = Rc::new(Cell::new(false));
+    let retry_delay = Rc::new(Cell::new(4_u64));
     let load = Rc::new({
         let (preview, status, retry) = (preview.downgrade(), status.downgrade(), retry.downgrade());
         move || {
@@ -1154,17 +1176,23 @@ fn load_discovery_preview<T: Send + 'static>(
             let more = more.clone();
             let busy = busy.clone();
             let settled = settled.clone();
+            let retry_delay = retry_delay.clone();
+            let section = section.clone();
+            let panel_widget = panel_widget.clone();
             let (preview, status, retry) =
                 (preview.downgrade(), status.downgrade(), retry.downgrade());
             glib::MainContext::default().spawn_local(async move {
-                let result = gio::spawn_blocking(move || fetch()).await;
+                let result = match DISCOVERY_POOL.push_future(move || fetch()) {
+                    Ok(job) => job.await.ok().and_then(Result::ok),
+                    Err(_) => None,
+                };
                 busy.set(false);
                 let (Some(preview), Some(status), Some(retry)) =
                     (preview.upgrade(), status.upgrade(), retry.upgrade())
                 else {
                     return;
                 };
-                if let Ok(Ok(data)) = result {
+                if let Some(data) = result {
                     settled.set(true);
                     if let Some(content) = render(data) {
                         let more = more.as_ref().and_then(glib::WeakRef::upgrade);
@@ -1175,6 +1203,12 @@ fn load_discovery_preview<T: Send + 'static>(
                             more.as_ref(),
                         );
                         preview.append(&content);
+                        if let (Some(panel), Some(section)) =
+                            (panel_widget.upgrade(), section.upgrade())
+                        {
+                            panel.set_visible(true);
+                            section.set_visible(true);
+                        }
                     } else {
                         let more = more.as_ref().and_then(glib::WeakRef::upgrade);
                         set_discovery_preview_state(
@@ -1192,13 +1226,15 @@ fn load_discovery_preview<T: Send + 'static>(
                         &retry,
                         more.as_ref(),
                     );
-                    schedule_category_retry(&retry);
+                    let delay = retry_delay.get();
+                    retry_delay.set((delay * 2).min(120));
+                    schedule_category_retry_after(&retry, Duration::from_secs(delay));
                 }
             });
         }
     });
-    let load_on_map = load.clone();
-    preview.connect_map(move |_| load_on_map());
+    // Hidden sections cannot receive a map signal. Start their work now.
+    load();
     retry.connect_clicked(move |_| load());
 }
 
@@ -1245,6 +1281,63 @@ fn set_discovery_preview_state(
 #[cfg(test)]
 mod discovery_preview_tests {
     use super::*;
+
+    #[test]
+    fn hidden_preview_starts_without_mapping_and_reveals_only_populated_content() {
+        crate::with_gtk_test(|| {
+            let section = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let event_loop = glib::MainLoop::new(None, false);
+            let done = event_loop.clone();
+            load_discovery_preview(
+                &section,
+                &section,
+                || Ok(()),
+                move |()| {
+                    done.quit();
+                    Some(gtk::Label::new(Some("Editor")).upcast())
+                },
+                None,
+            );
+            assert!(!section.is_visible());
+            let timeout = event_loop.clone();
+            glib::timeout_add_local_once(Duration::from_secs(2), move || timeout.quit());
+            event_loop.run();
+            assert!(section.is_visible());
+        });
+    }
+
+    #[test]
+    fn queued_appstream_icon_replaces_fallback_without_waiting_for_map() {
+        crate::with_gtk_test(|| {
+            let root =
+                std::env::temp_dir().join(format!("packlift-queued-icons-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("128x128")).unwrap();
+            let id = "org.example.Queued";
+            std::fs::write(
+                root.join("128x128/org.example.Queued.png"),
+                include_bytes!("../data/io.github.luis_gustavo_git_hub.Packlift.png"),
+            )
+            .unwrap();
+            let app = CatalogApp {
+                id: id.into(),
+                name: id.into(),
+                summary: String::new(),
+                reference: id.into(),
+                icon: Some(CatalogIcon::AppStream(root.clone())),
+            };
+            let image = catalog_icon(&app, 40);
+            let initial = image.paintable();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let context = glib::MainContext::default();
+            while image.paintable() == initial && Instant::now() < deadline {
+                context.iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_ne!(image.paintable(), initial);
+            assert_eq!(image.paintable(), catalog_icon(&app, 64).paintable());
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
 
     #[test]
     fn catalog_png_replaces_the_placeholder_at_card_size() {
@@ -1414,13 +1507,14 @@ mod discovery_preview_tests {
         let threads = (0..12)
             .map(|_| {
                 let (active, peak) = (active.clone(), peak.clone());
-                std::thread::spawn(move || {
-                    let _permit = DiscoveryRequestGuard::acquire();
-                    let count = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(count, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(10));
-                    active.fetch_sub(1, Ordering::SeqCst);
-                })
+                DISCOVERY_POOL
+                    .push(move || {
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(count, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(10));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    })
+                    .unwrap()
             })
             .collect::<Vec<_>>();
         for thread in threads {
@@ -2205,8 +2299,8 @@ fn load_daily_feature(
     let fetch_remote = remote.clone();
     load_discovery_preview(
         section,
+        section,
         move || {
-            let _permit = DiscoveryRequestGuard::acquire();
             let runner = worker()?;
             let mut apps = store::discovery_page(&runner, "trending", 1)?.apps;
             if apps.is_empty() {
@@ -3751,36 +3845,39 @@ fn load_queued_icons() {
     });
     for key in jobs {
         let (source, id) = key.clone();
-        background(
-            move || {
-                worker()
-                    .ok()
-                    .and_then(|runner| store::catalog_icon_bytes(&runner, &source, &id))
-            },
-            move |bytes| {
-                let texture = bytes.and_then(decode_catalog_icon);
-                let targets = ICONS.with_borrow_mut(|icons| {
-                    icons.active -= 1;
-                    if let Some(texture) = &texture {
-                        if icons.ready.len() >= 160 {
-                            if let Some(old_key) = icons.ready.keys().next().cloned() {
-                                icons.ready.remove(&old_key);
-                            }
+        glib::MainContext::default().spawn_local(async move {
+            let bytes = match ICON_POOL.push_future(move || {
+                static RUNNER: std::sync::OnceLock<Runner> = std::sync::OnceLock::new();
+                if RUNNER.get().is_none() {
+                    let _ = RUNNER.set(worker().ok()?);
+                }
+                store::catalog_icon_bytes(RUNNER.get()?, &source, &id)
+            }) {
+                Ok(job) => job.await.ok().flatten(),
+                Err(_) => None,
+            };
+            let texture = bytes.and_then(decode_catalog_icon);
+            let targets = ICONS.with_borrow_mut(|icons| {
+                icons.active -= 1;
+                if let Some(texture) = &texture {
+                    if icons.ready.len() >= 160 {
+                        if let Some(old_key) = icons.ready.keys().next().cloned() {
+                            icons.ready.remove(&old_key);
                         }
-                        icons.ready.insert(key.clone(), texture.clone());
                     }
-                    icons.pending.remove(&key).unwrap_or_default()
-                });
-                if let Some(texture) = texture {
-                    for (image, size) in targets {
-                        if let Some(image) = image.upgrade() {
-                            paint_icon(&image, &texture, size);
-                        }
+                    icons.ready.insert(key.clone(), texture.clone());
+                }
+                icons.pending.remove(&key).unwrap_or_default()
+            });
+            if let Some(texture) = texture {
+                for (image, size) in targets {
+                    if let Some(image) = image.upgrade() {
+                        paint_icon(&image, &texture, size);
                     }
                 }
-                load_queued_icons();
-            },
-        );
+            }
+            load_queued_icons();
+        });
     }
 }
 

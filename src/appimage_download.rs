@@ -307,10 +307,29 @@ fn select_release(release: Value, kind: &str, pattern: &str) -> Result<DirectDow
     })
 }
 
+fn download_args(limit: u64, protocol: &str) -> Vec<String> {
+    let mut args = curl_args(limit, 1800, protocol);
+    args.extend(
+        [
+            "--retry",
+            "3",
+            "--retry-connrefused",
+            "--retry-max-time",
+            "120",
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            "45",
+        ]
+        .map(str::to_owned),
+    );
+    args
+}
+
 pub fn download_direct(runner: &Runner, release: &DirectDownload, target: &Path) -> Result<()> {
     let parent = target.parent().ok_or_else(invalid_response)?;
     let limit = fs2::available_space(parent)?.min(8 * 1024 * 1024 * 1024);
-    if limit == 0 {
+    if limit == 0 || release.size.is_some_and(|size| size > limit) {
         return Err(PackliftError::Message(
             "There is no free space for the AppImage download.".into(),
         ));
@@ -320,7 +339,7 @@ pub fn download_direct(runner: &Runner, release: &DirectDownload, target: &Path)
     } else {
         "https"
     };
-    let mut args = curl_args(limit, 1800, protocol);
+    let mut args = download_args(limit, protocol);
     if let Some(condition) = &release.condition {
         args.extend(["--header".into(), condition.clone()]);
     }
@@ -358,7 +377,13 @@ pub fn download_direct(runner: &Runner, release: &DirectDownload, target: &Path)
         drop(stop);
         result
     })?;
-    report(fs::metadata(target)?.len());
+    let downloaded = fs::metadata(target)?.len();
+    report(downloaded);
+    if release.size.is_some_and(|size| downloaded != size) {
+        return Err(PackliftError::Message(
+            "The downloaded AppImage size differs from the published size.".into(),
+        ));
+    }
     runner.write("Verifying AppImage download");
     let checksum = match (&release.checksum, &release.checksum_url) {
         (Some(value), _) => Some(value.clone()),
@@ -421,6 +446,20 @@ mod tests {
             "ftp://downloads.example.org/pub/not-an-app.tar.gz",
         ] {
             assert!(!direct_appimage_source(source));
+        }
+    }
+
+    #[test]
+    fn appimage_retries_are_bounded_and_keep_the_download_limit() {
+        let args = download_args(12345, "https");
+        for pair in [
+            ["--retry", "3"],
+            ["--retry-max-time", "120"],
+            ["--speed-time", "45"],
+            ["--max-filesize", "12345"],
+            ["--proto-redir", "=https"],
+        ] {
+            assert!(args.windows(2).any(|args| args == pair));
         }
     }
 

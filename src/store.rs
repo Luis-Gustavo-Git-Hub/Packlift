@@ -1314,27 +1314,102 @@ pub fn screenshot_bytes(runner: &Runner, url: &str) -> Result<Vec<u8>> {
     fetch_with_timeout(runner, url, None, 18, 8 * 1024 * 1024)
 }
 
+const ICON_LIMIT: u64 = 1024 * 1024;
+
+fn usable_icon(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24
+        || bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
+        || String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).contains("<svg")
+}
+
+fn appstream_icon(runner: &Runner, directories: &[PathBuf], id: &str) -> Option<Vec<u8>> {
+    let mut paths = Vec::new();
+    for size in ["128x128@2", "128x128", "64x64@2", "64x64"] {
+        for directory in directories {
+            let path = directory.join(size).join(format!("{id}.png"));
+            if let Ok(file) = fs::File::open(&path) {
+                let mut bytes = Vec::new();
+                if file.take(ICON_LIMIT + 1).read_to_end(&mut bytes).is_ok()
+                    && bytes.len() as u64 <= ICON_LIMIT
+                    && usable_icon(&bytes)
+                {
+                    return Some(bytes);
+                }
+            }
+            paths.push(path.to_string_lossy().into_owned());
+        }
+    }
+    if !runner.sandbox {
+        return None;
+    }
+    // System AppStream data may only be visible on the host. Use one call
+    // for all sizes, with paths passed as positional arguments.
+    let mut args = vec!["sh".into(), "-c".into(),
+        r#"for path do if test -f "$path" && test -s "$path"; then exec cat -- "$path"; fi; done; exit 1"#.into(),
+        "packlift".into()];
+    args.extend(paths);
+    runner
+        .capture_bytes_limited(&args, false, ICON_LIMIT)
+        .ok()
+        .filter(|bytes| usable_icon(bytes))
+}
+
+fn flathub_icon_directories() -> [PathBuf; 2] {
+    let user = std::env::var_os("FLATPAK_USER_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::system::data_home().join("flatpak"));
+    let system = std::env::var_os("FLATPAK_SYSTEM_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/flatpak"));
+    [user, system].map(|root| {
+        root.join("appstream/flathub")
+            .join(std::env::consts::ARCH)
+            .join("active/icons")
+    })
+}
+
+fn fetch_catalog_icon(runner: &Runner, url: &str) -> Option<Vec<u8>> {
+    if !flathub_media(url) {
+        return None;
+    }
+    // A media URL includes the content hash. Reuse it across sessions and
+    // never replace working artwork with an empty response or an error page.
+    if let Some(bytes) = stale_store_response(url, ICON_LIMIT).filter(|bytes| usable_icon(bytes)) {
+        return Some(bytes);
+    }
+    let bytes = fetch_once(runner, url, None, 8, ICON_LIMIT, None).ok()?;
+    if !usable_icon(&bytes) {
+        return None;
+    }
+    cache_store_response(url, &bytes);
+    Some(bytes)
+}
+
 pub fn catalog_icon_bytes(runner: &Runner, icon: &CatalogIcon, id: &str) -> Option<Vec<u8>> {
     if !valid_app_id(id) {
         return None;
     }
     match icon {
         CatalogIcon::Flathub(url) => {
-            let get = |url: &str| {
-                flathub_media(url)
-                    .then(|| fetch_with_timeout(runner, url, None, 8, 1024 * 1024).ok())
-                    .flatten()
-            };
+            if let Some(bytes) = url
+                .as_deref()
+                .filter(|url| flathub_media(url))
+                .and_then(|url| stale_store_response(url, ICON_LIMIT))
+                .filter(|bytes| usable_icon(bytes))
+                .or_else(|| appstream_icon(runner, &flathub_icon_directories(), id))
+            {
+                return Some(bytes);
+            }
             if let Some(url) = url {
-                if let Some(icon) = get(url) {
+                if let Some(icon) = fetch_catalog_icon(runner, url) {
                     return Some(icon);
                 }
-                let normal = url.replace("/icons/128x128@2/", "/icons/128x128/");
-                if normal != *url {
-                    if let Some(icon) = get(&normal)
-                        .or_else(|| get(&normal.replace("/icons/128x128/", "/icons/64x64/")))
-                    {
-                        return Some(icon);
+                let small = url
+                    .replace("/icons/128x128@2/", "/icons/64x64/")
+                    .replace("/icons/128x128/", "/icons/64x64/");
+                if small != *url {
+                    if let Some(bytes) = fetch_catalog_icon(runner, &small) {
+                        return Some(bytes);
                     }
                 }
             }
@@ -1348,24 +1423,11 @@ pub fn catalog_icon_bytes(runner: &Runner, icon: &CatalogIcon, id: &str) -> Opti
             .ok()?;
             let metadata: Value = serde_json::from_slice(&metadata).ok()?;
             let icon = metadata["icon"].as_str()?;
-            get(icon)
+            fetch_catalog_icon(runner, icon)
         }
-        CatalogIcon::AppStream(directory) => ["128x128@2", "128x128", "64x64@2", "64x64"]
-            .iter()
-            .find_map(|size| {
-                let path = directory.join(size).join(format!("{id}.png"));
-                runner
-                    .capture_bytes_limited(
-                        &[
-                            "cat".into(),
-                            "--".into(),
-                            path.to_string_lossy().into_owned(),
-                        ],
-                        false,
-                        256 * 1024,
-                    )
-                    .ok()
-            }),
+        CatalogIcon::AppStream(directory) => {
+            appstream_icon(runner, std::slice::from_ref(directory), id)
+        }
     }
 }
 
@@ -1613,21 +1675,16 @@ pub fn install(runner: &Runner, remote: &Remote, app: &CatalogApp) -> Result<()>
         }
         remote.name.clone()
     };
-    runner.run(
-        &[
-            "flatpak".into(),
-            "install".into(),
-            flag.into(),
-            "--app".into(),
-            "--assumeyes".into(),
-            "--".into(),
-            name,
-            app.reference.clone(),
-        ],
-        false,
-        true,
-        true,
-    )?;
+    runner.run_flatpak_transaction(&[
+        "flatpak".into(),
+        "install".into(),
+        flag.into(),
+        "--app".into(),
+        "--assumeyes".into(),
+        "--".into(),
+        name,
+        app.reference.clone(),
+    ])?;
     Ok(())
 }
 
@@ -1660,10 +1717,16 @@ fn fetch_with_timeout(
             "No network connection is available. Reconnect and try again.".into(),
         ));
     }
+    // A validator without a cached body would turn a successful 304 into
+    // an empty catalog. Only revalidate entries we can actually reuse.
     let etag_path = post.is_none().then(|| store_etag_path(url));
+    let etag_path = etag_path.filter(|path| cached.is_some() || !path.exists());
     let mut last_error = None;
     for attempt in 0..3_u32 {
         match fetch_once(runner, url, post, seconds, max_bytes, etag_path.as_deref()) {
+            Ok(bytes) if bytes.is_empty() && cached.is_none() => {
+                last_error = Some(PackliftError::Message("Empty store response.".into()));
+            }
             Ok(bytes) => {
                 if post.is_none() {
                     if bytes.is_empty() {
@@ -1729,7 +1792,11 @@ fn store_response(url: &str, max_bytes: u64, max_age: Option<Duration>) -> Optio
         }
         None => false,
     };
-    if !metadata.file_type().is_file() || metadata.len() > max_bytes || expired {
+    if !metadata.file_type().is_file()
+        || metadata.len() == 0
+        || metadata.len() > max_bytes
+        || expired
+    {
         return None;
     }
     fs::read(path).ok()
@@ -1761,7 +1828,12 @@ fn cache_store_response(url: &str, bytes: &[u8]) {
     ));
     if fs::write(&temp, bytes).is_ok() {
         let _ = fs::rename(temp, &path);
-        prune_store_cache(parent);
+        static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        // Avoid a full directory scan for every icon in a grid.
+        let writes = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if writes.is_multiple_of(16) || bytes.len() >= 4 * 1024 * 1024 {
+            prune_store_cache(parent);
+        }
     }
 }
 
@@ -1811,7 +1883,8 @@ fn fetch_once(
     max_bytes: u64,
     etag_path: Option<&Path>,
 ) -> Result<Vec<u8>> {
-    if !runner.available("curl") {
+    let local = runner.sandbox && Path::new("/usr/bin/curl").is_file();
+    if !local && !runner.available("curl") {
         if !runner.available("wget") {
             return Err(PackliftError::Message(
                 "The store requires curl or wget on the host.".into(),
@@ -1823,7 +1896,7 @@ fn fetch_once(
             "--https-only".into(),
             "--max-redirect=5".into(),
             "--timeout=8".into(),
-            "--tries=3".into(),
+            "--tries=1".into(),
             "--quiet".into(),
             "-O".into(),
             "-".into(),
@@ -1852,9 +1925,6 @@ fn fetch_once(
         "6".into(),
         "--max-time".into(),
         seconds.to_string(),
-        "--retry".into(),
-        "2".into(),
-        "--retry-connrefused".into(),
         "--max-filesize".into(),
         max_bytes.to_string(),
     ];
@@ -1885,7 +1955,7 @@ fn fetch_once(
         ]);
     }
     args.extend(["--".into(), url.into()]);
-    runner.capture_bytes_limited(&args, false, max_bytes)
+    runner.capture_bytes_limited(&args, local, max_bytes)
 }
 
 fn valid_app_id(id: &str) -> bool {
@@ -1917,6 +1987,27 @@ fn valid_path_component(component: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_catalog_icons_prefer_valid_high_resolution_from_either_scope() {
+        let root =
+            std::env::temp_dir().join(format!("packlift-store-icons-{}", std::process::id()));
+        let dirs = [root.join("user"), root.join("system")];
+        let runner = Runner::new(Some(root.clone()), std::sync::Arc::new(|_| {})).unwrap();
+        let png = include_bytes!("../data/io.github.luis_gustavo_git_hub.Packlift.png");
+        let id = "org.mozilla.firefox";
+        for dir in &dirs {
+            fs::create_dir_all(dir.join("128x128")).unwrap();
+        }
+        fs::write(
+            dirs[0].join("128x128/org.mozilla.firefox.png"),
+            b"<html>error</html>",
+        )
+        .unwrap();
+        fs::write(dirs[1].join("128x128/org.mozilla.firefox.png"), png).unwrap();
+        assert_eq!(appstream_icon(&runner, &dirs, id).unwrap(), png.as_slice());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn catalog_keeps_the_published_icon_url() {
