@@ -1558,6 +1558,12 @@ fn menu_shortcut_repair(
     let status_ref = status.downgrade();
     let current_ref = Rc::downgrade(&current);
     button.connect_clicked(move |button| {
+        if let Some(status) = status_ref.upgrade() {
+            status.set_visible(regenerate);
+            if regenerate {
+                status.set_label(tr("Regenerating icon…"));
+            }
+        }
         button.set_sensitive(false);
         let button = button.downgrade();
         let status_ref = status_ref.clone();
@@ -1569,7 +1575,13 @@ fn menu_shortcut_repair(
             let result = gio::spawn_blocking(move || {
                 installer().and_then(|manager| {
                     if regenerate {
-                        manager.regenerate_appimage_icon(&app_id)
+                        manager
+                            .regenerate_appimage_icon(&app_id)
+                            .inspect_err(|error| {
+                                manager
+                                    .runner
+                                    .write(&format!("AppImage icon regeneration failed: {error}"));
+                            })
                     } else {
                         manager.repair_local_menu_shortcut(&app_id)
                     }

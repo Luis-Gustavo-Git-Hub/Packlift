@@ -620,3 +620,4 @@ Loading release notes…|Carregando notas da atualização…|Cargando notas de 
 No release notes available for this version.|Sem notas disponíveis para esta versão.|No hay notas para esta versión.|Нет примечаний для этой версии.|此版本没有发行说明。
 Unknown|Desconhecida|Desconocida|Неизвестно|未知
 Target version|Versão de destino|Versión de destino|Целевая версия|目标版本
+Regenerating icon…|Regenerando ícone…|Regenerando icono…|Обновление значка…|正在重新生成图标…

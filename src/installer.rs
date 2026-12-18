@@ -34,7 +34,7 @@ fn contains_only_flatpak(listing: &str) -> bool {
 
 const FLATPAK_WINE: &str = "org.winehq.Wine//wow64-25.08";
 const DEFAULT_PROTON: &str = "GE-Proton";
-const APPIMAGE_ICON_QUALITY_VERSION: u64 = 2;
+const APPIMAGE_ICON_QUALITY_VERSION: u64 = 3;
 type RpmHeaderIndex = HashMap<u32, (u32, u32, u32)>;
 type SystemLauncher = (String, Vec<String>, String, bool, String);
 
@@ -1160,9 +1160,15 @@ impl Installer {
                 name.clone(),
             )
         });
+        // .DirIcon is often a broken symlink. Use it only as a fallback
+        // when we have no matching artwork in the icon theme or root.
+        candidates.truncate(31);
         candidates.push(".DirIcon".into());
         let mut best_icon: Option<AppImageIconCandidate> = None;
-        for candidate in candidates.into_iter().take(32) {
+        for candidate in candidates {
+            if candidate == ".DirIcon" && best_icon.as_ref().is_some_and(|best| best.priority.0) {
+                break;
+            }
             let Ok(bytes) = self.runner.capture_bytes(
                 &[
                     "unsquashfs".into(),
@@ -1193,11 +1199,15 @@ impl Installer {
                 suffix == "svg",
                 appimage_icon_resolution(suffix, &bytes),
             );
+            if priority.2 == 0 {
+                continue;
+            }
             if best_icon
                 .as_ref()
                 .is_none_or(|best| priority > best.priority)
             {
                 best_icon = Some(AppImageIconCandidate {
+                    source: candidate,
                     priority,
                     extension: suffix,
                     bytes,
@@ -1209,6 +1219,15 @@ impl Installer {
             fs::create_dir_all(&directory)?;
             let icon = directory.join(format!("{}.{}", package.digest, best_icon.extension));
             fs::write(&icon, best_icon.bytes)?;
+            self.runner.write(&format!(
+                "Selected AppImage icon {:?} ({})",
+                best_icon.source,
+                if best_icon.extension == "svg" {
+                    "SVG".to_owned()
+                } else {
+                    format!("{} px", best_icon.priority.2)
+                }
+            ));
             package.icon = Some(icon);
         }
         Ok(())
@@ -2621,8 +2640,26 @@ fi"#
         self.refresh_appimage_icon(&mut app, true)?;
         if export {
             self.sync_app_menu_entry(&mut app)?;
+            let entry = &app["exports"][0];
+            let shortcut = entry["desktop"]
+                .as_str()
+                .map(Path::new)
+                .and_then(desktop_icon_name);
+            let expected = entry["linux_menu_icon"]
+                .as_str()
+                .or_else(|| entry["icon"].as_str());
+            if shortcut.as_deref() != expected
+                || expected.is_none_or(|icon| !Path::new(icon).is_file())
+            {
+                return Err(PackliftError::Message(
+                    "The menu icon could not be saved.".into(),
+                ));
+            }
         }
         self.registry.save(&app)?;
+        self.runner.write(&format!(
+            "Regenerated AppImage icon for {id} (menu export: {export})"
+        ));
         Ok(app)
     }
 
@@ -4754,6 +4791,7 @@ fn wrap_windows_argv(
 }
 
 struct AppImageIconCandidate {
+    source: String,
     priority: (bool, bool, u32),
     extension: &'static str,
     bytes: Vec<u8>,
@@ -4777,7 +4815,10 @@ fn appimage_icon_candidate_priority(name: &str, requested_icon: &str) -> (bool, 
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let matches_requested = !requested.is_empty() && candidate_stem == requested;
+    // Desktop files can use a hyphenated alias for a CamelCase theme icon.
+    let normalized = |name: &str| name.replace(['-', '_', ' '], "");
+    let requested = normalized(&requested);
+    let matches_requested = !requested.is_empty() && normalized(&candidate_stem) == requested;
     let is_vector = path
         .extension()
         .and_then(|value| value.to_str())
@@ -7826,13 +7867,14 @@ mod tests {
         let nested = source.join("usr/share/icons/hicolor/256x256/apps");
         fs::create_dir_all(&nested).unwrap();
         let png = include_bytes!("../data/io.github.luis_gustavo_git_hub.Packlift.png");
-        fs::write(nested.join("org.example.Editor.png"), png).unwrap();
-        fs::write(source.join("org.example.Editor.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(nested.join("EpicGamesLauncher.png"), png).unwrap();
+        fs::write(source.join("epic-games-launcher.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         fs::write(
             source.join("Editor.desktop"),
-            "[Desktop Entry]\nName=My Editor\nIcon=org.example.Editor\n",
+            "[Desktop Entry]\nName=My Editor\nIcon=epic-games-launcher\n",
         )
         .unwrap();
+        std::os::unix::fs::symlink("missing.png", source.join(".DirIcon")).unwrap();
         fs::write(source.join("AppRun"), "#!/bin/sh\n").unwrap();
         let squash = root.join("image.sq");
         assert!(Command::new("mksquashfs")
@@ -7897,6 +7939,13 @@ mod tests {
         assert!(fs::read_to_string(export["desktop"].as_str().unwrap())
             .unwrap()
             .contains(&format!("Icon={refreshed}\n")));
+        drop(installer);
+        let log = fs::read_to_string(root.join("data/flatapk.log")).unwrap();
+        assert!(log.contains("Selected AppImage icon"));
+        assert!(log.contains("Regenerated AppImage icon"));
+        assert!(!log
+            .lines()
+            .any(|line| line.contains("-cat ") && line.ends_with(".DirIcon")));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -7904,6 +7953,13 @@ mod tests {
     fn appimage_icons_prefer_exact_names_and_the_highest_available_resolution() {
         use super::{appimage_icon_candidate_priority, appimage_icon_resolution};
 
+        assert!(
+            appimage_icon_candidate_priority(
+                "usr/share/icons/hicolor/256x256/apps/EpicGamesLauncher.png",
+                "epic-games-launcher"
+            )
+            .0
+        );
         let requested = "org.example.Editor.png";
         let low = "usr/share/icons/hicolor/128x128/apps/org.example.Editor.png";
         let high = "usr/share/icons/hicolor/512x512/apps/org.example.Editor.png";
