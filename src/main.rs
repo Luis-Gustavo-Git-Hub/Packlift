@@ -129,8 +129,11 @@ fn main() -> glib::ExitCode {
                  .packlift-update-section { padding: 18px; border-radius: 14px; background: @card_bg_color; border: 1px solid alpha(@borders, 0.55); }
                  .packlift-update-flatpak { padding: 18px; border-radius: 16px; background-image: linear-gradient(135deg, alpha(#4a90d9, 0.18), alpha(@card_bg_color, 0.98) 62%); border: 1px solid alpha(#4a90d9, 0.42); }
                  .packlift-flatpak-update-icon { padding: 3px; border-radius: 11px; }
-                 .packlift-library-sidebar { padding: 6px; border-radius: 0 12px 12px 0; background: alpha(@window_fg_color, 0.035); }
-                 .packlift-library-details { padding: 34px; }
+                 .packlift-library-sidebar { padding: 14px; border-radius: 0 12px 12px 0; background: alpha(@window_fg_color, 0.035); }
+                 .packlift-library-count { padding: 3px 10px; border-radius: 99px; background: alpha(@accent_bg_color, 0.16); font-weight: bold; }
+                 .packlift-library-sidebar list > row:selected { background: alpha(@accent_bg_color, 0.18); box-shadow: inset 3px 0 @accent_bg_color; color: @window_fg_color; }
+                 .packlift-library-details { padding: 16px 22px; }
+                 .packlift-library-facts { border-radius: 12px; background: @card_bg_color; border: 1px solid alpha(@borders, 0.6); }
                  .packlift-library-detail-hero { padding: 18px; border-radius: 14px; background-image: linear-gradient(120deg, alpha(@accent_bg_color, 0.16), alpha(@card_bg_color, 0.96) 70%); border: 1px solid alpha(@accent_bg_color, 0.24); }
                  .packlift-library-detail-row { padding: 12px 14px; border-radius: 9px; background: @card_bg_color; }
                  .packlift-update-hero { padding: 16px; border-radius: 14px; background-image: linear-gradient(115deg, alpha(@accent_bg_color, 0.24), alpha(@accent_bg_color, 0.08)); border: 1px solid alpha(@accent_bg_color, 0.34); }
@@ -421,12 +424,9 @@ fn render_home(app: &adw::Application, window: &adw::ApplicationWindow) {
     window.set_widget_name("packlift-library");
     window.set_resizable(true);
     let host_access = host_access_available();
-    if host_access {
-        store_ui::preload(app, window);
-    }
     let toolbar = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
-    header.set_title_widget(Some(&adw::WindowTitle::new("Packlift", "")));
+    header.set_title_widget(Some(&adw::WindowTitle::new(tr("Library"), "")));
 
     let (menu, popover, actions) = action_menu(tr("Packlift menu"), "open-menu-symbolic");
     let store = gtk::Button::builder()
@@ -558,24 +558,40 @@ fn render_home(app: &adw::Application, window: &adw::ApplicationWindow) {
     spinner.start();
     library.append(&loading);
     library.append(&spinner);
-    let (owner, target, view) = (window.downgrade(), library.downgrade(), toolbar.downgrade());
+    let owner = window.downgrade();
     let application = app.clone();
-    glib::MainContext::default().spawn_local(async move {
-        let worker = gio::spawn_blocking(|| installer().and_then(|manager| manager.library_apps()));
-        let records = worker.await.unwrap_or_else(|_| {
-            Err(PackliftError::Message(
-                tr("Could not load your library").into(),
-            ))
-        });
-        let (Some(window), Some(library), Some(toolbar)) =
-            (owner.upgrade(), target.upgrade(), view.upgrade())
-        else {
+    let snapshot = Rc::new(RefCell::new(None::<Vec<Value>>));
+    let busy = Rc::new(std::cell::Cell::new(false));
+    library.connect_map(move |library| {
+        if busy.replace(true) {
             return;
-        };
-        while let Some(child) = library.first_child() {
-            library.remove(&child);
         }
-        populate_library(&application, &window, &toolbar, &library, records);
+        let busy = busy.clone();
+        let snapshot = snapshot.clone();
+        let application = application.clone();
+        let owner = owner.clone();
+        let target = library.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            let worker =
+                gio::spawn_blocking(|| installer().and_then(|manager| manager.library_apps()));
+            let records = worker.await.unwrap_or_else(|_| {
+                Err(PackliftError::Message(
+                    tr("Could not load your library").into(),
+                ))
+            });
+            busy.set(false);
+            let (Some(window), Some(library)) = (owner.upgrade(), target.upgrade()) else {
+                return;
+            };
+            if records.is_ok() && snapshot.borrow().as_ref() == records.as_ref().ok() {
+                return;
+            }
+            *snapshot.borrow_mut() = records.as_ref().ok().cloned();
+            while let Some(child) = library.first_child() {
+                library.remove(&child);
+            }
+            populate_library(&application, &window, &library, records);
+        });
     });
     content.append(&library);
 
@@ -586,14 +602,17 @@ fn render_home(app: &adw::Application, window: &adw::ApplicationWindow) {
         .build();
     toolbar.set_content(Some(&scroll));
     updates_ui::attach(&toolbar, &header, window);
-    window.set_content(Some(&toolbar));
+    if host_access {
+        store_ui::show_library(app, window, &toolbar);
+    } else {
+        window.set_content(Some(&toolbar));
+    }
     store.grab_focus();
 }
 
 fn populate_library(
     app: &adw::Application,
     window: &adw::ApplicationWindow,
-    toolbar: &adw::ToolbarView,
     library: &gtk::Box,
     records: Result<Vec<Value>>,
 ) {
@@ -613,7 +632,8 @@ fn populate_library(
             search.set_placeholder_text(Some(tr("Search programs and games")));
             search.set_hexpand(true);
             let search_focus = search.downgrade();
-            page_shortcut(toolbar, "<Control>f", move || {
+            let split = gtk::Paned::new(gtk::Orientation::Horizontal);
+            page_shortcut(&split, "<Control>f", move || {
                 if let Some(search) = search_focus.upgrade() {
                     search.grab_focus();
                 }
@@ -657,12 +677,29 @@ fn populate_library(
                 tr("No matches"),
                 tr("Try a different search or filter."),
             );
-            empty.set_visible(false);
+            let reset = text_button(tr("Clear filters"));
+            reset.add_css_class("pill");
+            reset.set_halign(gtk::Align::Center);
+            let entry = search.downgrade();
+            let dropdown = scope.downgrade();
+            reset.connect_clicked(move |_| {
+                if let (Some(entry), Some(dropdown)) = (entry.upgrade(), dropdown.upgrade()) {
+                    entry.set_text("");
+                    dropdown.set_selected(0);
+                    entry.grab_focus();
+                }
+            });
+            empty.set_child(Some(&reset));
             let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 10);
             sidebar.set_size_request(290, -1);
             sidebar.add_css_class("packlift-library-sidebar");
             let sidebar_title = home_label(tr("Applications"), "title-3");
-            sidebar.append(&sidebar_title);
+            let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            sidebar_title.set_hexpand(true);
+            heading.append(&sidebar_title);
+            let count = home_label(&rows.len().to_string(), "packlift-library-count");
+            heading.append(&count);
+            sidebar.append(&heading);
             sidebar.append(&filters);
             let list_scroll = gtk::ScrolledWindow::builder()
                 .hscrollbar_policy(gtk::PolicyType::Never)
@@ -671,20 +708,21 @@ fn populate_library(
                 .child(&list)
                 .build();
             sidebar.append(&list_scroll);
-            sidebar.append(&empty);
 
             let details = gtk::Box::new(gtk::Orientation::Vertical, 0);
             details.set_hexpand(true);
             details.set_vexpand(true);
             details.set_valign(gtk::Align::Start);
             details.add_css_class("packlift-library-details");
-            let split = gtk::Paned::new(gtk::Orientation::Horizontal);
             split.set_start_child(Some(&sidebar));
             let detail_scroll = gtk::ScrolledWindow::builder()
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .child(&details)
                 .build();
-            split.set_end_child(Some(&detail_scroll));
+            let panel = gtk::Stack::new();
+            panel.add_named(&detail_scroll, Some("details"));
+            panel.add_named(&empty, Some("empty"));
+            split.set_end_child(Some(&panel));
             split.set_position(310);
             split.set_resize_start_child(false);
             split.set_shrink_start_child(false);
@@ -738,6 +776,7 @@ fn populate_library(
             }
 
             let list_ref = list.downgrade();
+            let panel = panel.downgrade();
             let update_filter = Rc::new(move |query: &str, scope: u32| {
                 let Some(list) = list_ref.upgrade() else {
                     return;
@@ -747,7 +786,7 @@ fn populate_library(
                     .get(scope as usize)
                     .unwrap_or(&LIBRARY_FILTERS[0])
                     .1;
-                let mut matches = false;
+                let mut matches = 0;
                 for (row, _, searchable, record) in rows.iter() {
                     let record = record.borrow();
                     let visible = (searchable.contains(&query)
@@ -756,10 +795,18 @@ fn populate_library(
                             .is_some_and(|subtitle| subtitle.to_lowercase().contains(&query)))
                         && filter(&record);
                     row.set_visible(visible);
-                    matches |= visible;
+                    matches += usize::from(visible);
                 }
-                list.set_visible(matches);
-                empty.set_visible(!matches);
+                let total = rows.len();
+                let label = if matches == total {
+                    total.to_string()
+                } else {
+                    format!("{matches} / {total}")
+                };
+                count.set_label(&label);
+                if let Some(panel) = panel.upgrade() {
+                    panel.set_visible_child_name(if matches == 0 { "empty" } else { "details" });
+                }
                 if !list.selected_row().is_some_and(|row| row.is_visible()) {
                     list.select_row(
                         rows.iter()
@@ -1245,7 +1292,7 @@ fn library_detail(
     window: &adw::ApplicationWindow,
 ) -> gtk::Box {
     let record = current.borrow();
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 22);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 14);
     content.add_css_class("packlift-library-detail-content");
     content.set_hexpand(true);
 
@@ -1279,7 +1326,8 @@ fn library_detail(
     hero.append(&identity);
     content.append(&hero);
 
-    content.append(&home_label(tr("Details"), "title-3"));
+    let facts = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    facts.add_css_class("packlift-library-facts");
     let fields = [
         (
             tr("Application ID"),
@@ -1295,7 +1343,14 @@ fn library_detail(
         let Some(value) = value.filter(|value| !value.is_empty()) else {
             continue;
         };
-        content.append(&library_detail_row(label, value));
+        if facts.first_child().is_some() {
+            facts.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+        facts.append(&library_detail_row(label, value));
+    }
+    if facts.first_child().is_some() {
+        content.append(&home_label(tr("Details"), "title-3"));
+        content.append(&facts);
     }
 
     for section in
@@ -1458,7 +1513,10 @@ fn menu_shortcut_repair(
 
 fn library_detail_row(label: &str, value: &str) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-    row.add_css_class("packlift-library-detail-row");
+    row.set_margin_top(10);
+    row.set_margin_bottom(10);
+    row.set_margin_start(14);
+    row.set_margin_end(14);
     let key = home_label(label, "dim-label");
     key.set_size_request(130, -1);
     key.set_valign(gtk::Align::Start);
@@ -2348,7 +2406,14 @@ fn run_job_with_progress<F>(
     let progress_slot = inline.map(ObjectExt::downgrade);
     let release_slot = progress_slot.clone();
     let owner = window.downgrade();
-    let original = window.content().map(|content| content.downgrade());
+    let current_page = |window: &adw::ApplicationWindow| {
+        let content = window.content()?;
+        if let Some(stack) = content.downcast_ref::<gtk::Stack>() {
+            return stack.visible_child();
+        }
+        Some(content)
+    };
+    let original = current_page(window).map(|content| content.downgrade());
     let application = app.clone();
     let completed_owner = owner.clone();
     let id = operations_ui::submit(
@@ -2360,7 +2425,7 @@ fn run_job_with_progress<F>(
                 .upgrade()
                 .filter(|window| window.application().is_some());
             let still_here = window.as_ref().is_some_and(|window| {
-                original.as_ref().and_then(glib::WeakRef::upgrade) == window.content()
+                original.as_ref().and_then(glib::WeakRef::upgrade) == current_page(window)
             });
             if let Ok(Some(record)) = &result {
                 if record["method"] == "flatpak"
@@ -3814,4 +3879,50 @@ mod windows_shortcut_command_tests {
         .is_none());
         assert!(!valid_windows_program_id(""));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn library_filters_show_a_recoverable_empty_state() {
+    with_gtk_test(|| {
+        let app = adw::Application::builder().build();
+        let window = adw::ApplicationWindow::builder().build();
+        let library = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        populate_library(
+            &app,
+            &window,
+            &library,
+            Ok(vec![serde_json::json!({
+                "name":"Long application name for narrow screens", "method":"native", "version":"1.0"
+            })]),
+        );
+        let split = library.first_child().and_downcast::<gtk::Paned>().unwrap();
+        let sidebar = split.start_child().unwrap();
+        let heading = sidebar.first_child().unwrap();
+        let count = heading.last_child().and_downcast::<gtk::Label>().unwrap();
+        let scope = heading
+            .next_sibling()
+            .unwrap()
+            .last_child()
+            .and_downcast::<gtk::DropDown>()
+            .unwrap();
+        let panel = split.end_child().and_downcast::<gtk::Stack>().unwrap();
+        scope.set_selected(1);
+        assert_eq!(count.label(), "0 / 1");
+        let empty = panel
+            .visible_child()
+            .and_downcast::<adw::StatusPage>()
+            .unwrap();
+        empty
+            .child()
+            .and_downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        assert_eq!(count.label(), "1");
+        assert_eq!(panel.visible_child_name().as_deref(), Some("details"));
+        for width in [760, 1120] {
+            assert!(library.measure(gtk::Orientation::Vertical, width).0 > 0);
+        }
+        window.close();
+    });
 }

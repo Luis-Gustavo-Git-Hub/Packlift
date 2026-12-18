@@ -1749,10 +1749,17 @@ fn fetch_with_timeout(
     // A validator without a cached body would turn a successful 304 into
     // an empty catalog. Only revalidate entries we can actually reuse.
     let etag_path = post.is_none().then(|| store_etag_path(url));
-    let etag_path = etag_path.filter(|path| cached.is_some() || !path.exists());
+    // curl can abort before sending a request if --etag-save cannot open
+    // its output. Prepare the directory even on the first catalog request.
+    let mut etag_path = etag_path.filter(|path| {
+        (cached.is_some() || !path.exists()) && prepare_cache_directory(path).is_some()
+    });
     let mut last_error = None;
     for attempt in 0..3_u32 {
-        match fetch_once(runner, url, post, seconds, max_bytes, etag_path.as_deref()) {
+        // A host curl may have different filesystem access than the sandbox.
+        // Retry without validators if the first transfer failed.
+        let validator = etag_path.take();
+        match fetch_once(runner, url, post, seconds, max_bytes, validator.as_deref()) {
             Ok(bytes) if bytes.is_empty() && cached.is_none() => {
                 last_error = Some(PackliftError::Message("Empty store response.".into()));
             }
@@ -1835,20 +1842,25 @@ fn store_etag_path(url: &str) -> PathBuf {
     store_cache_path(url).with_extension("etag")
 }
 
-fn cache_store_response(url: &str, bytes: &[u8]) {
-    let path = store_cache_path(url);
-    let Some(parent) = path.parent() else { return };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    if !fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-        return;
+fn prepare_cache_directory(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    fs::create_dir_all(parent).ok()?;
+    if !fs::symlink_metadata(parent).ok()?.file_type().is_dir() {
+        return None;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
+    Some(parent)
+}
+
+fn cache_store_response(url: &str, bytes: &[u8]) {
+    let path = store_cache_path(url);
+    let Some(parent) = prepare_cache_directory(&path) else {
+        return;
+    };
     let temp = path.with_extension(format!(
         "tmp-{}",
         SystemTime::now()
@@ -2046,6 +2058,17 @@ mod tests {
             flathub_catalog_app(&hit).unwrap().icon,
             Some(CatalogIcon::Flathub(Some(url.into())))
         );
+    }
+
+    #[test]
+    fn first_store_request_can_write_its_validator_before_the_body_exists() {
+        let root =
+            std::env::temp_dir().join(format!("packlift-first-fetch-{}", std::process::id()));
+        let validator = root.join("store-cache/app.etag");
+        assert_eq!(prepare_cache_directory(&validator), validator.parent());
+        fs::write(&validator, b"etag").unwrap();
+        assert!(prepare_cache_directory(&validator.join("nested")).is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -610,3 +610,4 @@ Downloading Flatpak|Baixando Flatpak|Descargando Flatpak|Загрузка Flatpa
 Verifying AppImage download|Verificando o AppImage baixado|Verificando la descarga de AppImage|Проверка загруженного AppImage|正在验证下载的 AppImage
 Up to date|Em dia|Al día|Обновлено|已是最新版本
 Background update checks are active|Busca de atualizações em segundo plano ativa|Búsqueda de actualizaciones en segundo plano activa|Фоновая проверка обновлений активна|后台更新检查已启用
+Clear filters|Limpar filtros|Borrar filtros|Сбросить фильтры|清除筛选条件

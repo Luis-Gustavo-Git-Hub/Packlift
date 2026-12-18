@@ -62,7 +62,7 @@ struct StoreView {
 #[derive(Clone)]
 struct StoreSession {
     window: glib::WeakRef<adw::ApplicationWindow>,
-    toolbar: adw::ToolbarView,
+    pages: gtk::Stack,
     search: gtk::SearchEntry,
 }
 
@@ -96,8 +96,45 @@ fn store_session(app: &adw::Application, window: &adw::ApplicationWindow) -> Sto
     session
 }
 
-pub(super) fn preload(app: &adw::Application, window: &adw::ApplicationWindow) {
-    store_session(app, window);
+fn main_pages(store: &impl IsA<gtk::Widget>) -> gtk::Stack {
+    let pages = gtk::Stack::builder()
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .transition_duration(230)
+        .build();
+    pages.add_named(store, Some("store"));
+    pages
+}
+
+fn navigate(window: &adw::ApplicationWindow, pages: &gtk::Stack, library: bool) {
+    let (page, title, direction) = if library {
+        (
+            "library",
+            tr("Library"),
+            gtk::StackTransitionType::SlideRight,
+        )
+    } else {
+        ("store", tr("Store"), gtk::StackTransitionType::SlideLeft)
+    };
+    window.set_widget_name(&format!("packlift-{page}"));
+    window.set_title(Some(title));
+    pages.set_visible_child_full(page, direction);
+    if window.content().as_ref() != Some(pages.upcast_ref::<gtk::Widget>()) {
+        window.set_content(Some(pages));
+    }
+}
+
+pub(super) fn show_library(
+    app: &adw::Application,
+    window: &adw::ApplicationWindow,
+    toolbar: &adw::ToolbarView,
+) {
+    let pages = store_session(app, window).pages;
+    if let Some(previous) = pages.child_by_name("library") {
+        pages.remove(&previous);
+    }
+    pages.add_named(toolbar, Some("library"));
+    navigate(window, &pages, true);
 }
 
 pub(super) fn show(app: &adw::Application, window: &adw::ApplicationWindow) {
@@ -106,9 +143,7 @@ pub(super) fn show(app: &adw::Application, window: &adw::ApplicationWindow) {
         return;
     }
     let session = store_session(app, window);
-    window.set_widget_name("packlift-store");
-    window.set_title(Some(tr("Store")));
-    window.set_content(Some(&session.toolbar));
+    navigate(window, &session.pages, false);
     window.present();
     session.search.grab_focus();
 }
@@ -281,7 +316,12 @@ fn create_store(app: &adw::Application, window: &adw::ApplicationWindow) -> Stor
         "view-grid-symbolic",
         move || {
             if let (Some(app), Some(window)) = (application.upgrade(), home.upgrade()) {
-                render_home(&app, &window);
+                let pages = store_session(&app, &window).pages;
+                if pages.child_by_name("library").is_some() {
+                    navigate(&window, &pages, true);
+                } else {
+                    render_home(&app, &window);
+                }
             }
         },
     );
@@ -432,7 +472,7 @@ fn create_store(app: &adw::Application, window: &adw::ApplicationWindow) -> Stor
     view.load_remotes();
     StoreSession {
         window: window.downgrade(),
-        toolbar,
+        pages: main_pages(&toolbar),
         search: view.search.clone(),
     }
 }
@@ -4524,5 +4564,30 @@ fn background<T: Send + 'static>(
         if let Ok(result) = gio::spawn_blocking(job).await {
             done(result);
         }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn main_navigation_preserves_searches_in_both_directions() {
+    crate::with_gtk_test(|| {
+        let window = adw::ApplicationWindow::builder().build();
+        let store = gtk::SearchEntry::new();
+        let library = gtk::SearchEntry::new();
+        let pages = main_pages(&store);
+        pages.add_named(&library, Some("library"));
+        navigate(&window, &pages, false);
+        store.set_text("Firefox");
+        navigate(&window, &pages, true);
+        assert_eq!(window.widget_name(), "packlift-library");
+        library.set_text("Editor");
+        navigate(&window, &pages, false);
+        assert_eq!(pages.visible_child_name().as_deref(), Some("store"));
+        assert_eq!(store.text(), "Firefox");
+        navigate(&window, &pages, true);
+        assert_eq!(pages.visible_child_name().as_deref(), Some("library"));
+        assert_eq!(library.text(), "Editor");
+        assert_eq!(pages.transition_duration(), 230);
+        window.close();
     });
 }
