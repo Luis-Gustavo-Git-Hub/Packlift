@@ -2100,7 +2100,10 @@ fn populate_package_review(
             title.add_css_class("title-2");
             title.set_xalign(0.0);
             body.append(&title);
-            let message = if matches!(error, PackliftError::HostAccessRequired) {
+            let message = if matches!(&error, PackliftError::Message(message) if message == packlift::installer::ARCHIVED_FLATPAK)
+            {
+                tr(packlift::installer::ARCHIVED_FLATPAK).into()
+            } else if matches!(error, PackliftError::HostAccessRequired) {
                 tr("This format needs system access. In sandbox mode, choose a type 2 AppImage or a Linux TAR archive.").into()
             } else {
                 error.to_string()

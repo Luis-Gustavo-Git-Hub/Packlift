@@ -19,6 +19,19 @@ use crate::{
     APP_ID,
 };
 
+pub const ARCHIVED_FLATPAK: &str =
+    "Extract this archive first, then open the .flatpak file inside to install or update the app.";
+
+fn contains_only_flatpak(listing: &str) -> bool {
+    let mut files = listing
+        .lines()
+        .filter(|name| !name.is_empty() && !name.ends_with('/'));
+    files
+        .next()
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".flatpak"))
+        && files.next().is_none()
+}
+
 const FLATPAK_WINE: &str = "org.winehq.Wine//wow64-25.08";
 const DEFAULT_PROTON: &str = "GE-Proton";
 const APPIMAGE_ICON_QUALITY_VERSION: u64 = 2;
@@ -1038,6 +1051,9 @@ impl Installer {
             ],
             true,
         )?;
+        if contains_only_flatpak(&output) {
+            return Err(PackliftError::Message(ARCHIVED_FLATPAK.into()));
+        }
         let executable = output
             .lines()
             .find(|line| line.to_ascii_lowercase().ends_with(".exe"));
@@ -6797,6 +6813,16 @@ fn find_dir_binary(dir: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn actions_artifacts_are_not_portable_app_archives() {
+        assert!(super::contains_only_flatpak("Packlift-x86_64.flatpak\n"));
+        assert!(super::contains_only_flatpak("build/\nbuild/App.flatpak\n"));
+        assert!(!super::contains_only_flatpak(
+            "bin/Game\nextra/App.flatpak\n"
+        ));
+        assert!(!super::contains_only_flatpak("Game/Game.exe\n"));
+    }
+
     use super::{
         desktop_exec, elevated_command, first_cpus, ico_to_png, parse_switcheroo_gpus,
         parse_taskset_cpus, resolve_windows_options, store_windows_options,

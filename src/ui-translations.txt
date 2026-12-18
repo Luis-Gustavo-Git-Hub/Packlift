@@ -611,3 +611,4 @@ Verifying AppImage download|Verificando o AppImage baixado|Verificando la descar
 Up to date|Em dia|Al día|Обновлено|已是最新版本
 Background update checks are active|Busca de atualizações em segundo plano ativa|Búsqueda de actualizaciones en segundo plano activa|Фоновая проверка обновлений активна|后台更新检查已启用
 Clear filters|Limpar filtros|Borrar filtros|Сбросить фильтры|清除筛选条件
+Extract this archive first, then open the .flatpak file inside to install or update the app.|Extraia o arquivo compactado e abra o arquivo .flatpak que está dentro dele para instalar ou atualizar o aplicativo.|Extrae el archivo y abre el .flatpak que contiene para instalar o actualizar la aplicación.|Распакуйте архив и откройте файл .flatpak для установки или обновления приложения.|请先解压，然后打开其中的 .flatpak 文件以安装或更新应用。
