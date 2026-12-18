@@ -435,15 +435,14 @@ impl CatalogSearch {
         let start = (page - 1) * PAGE_SIZE + if page > 1 { featured } else { 0 };
         let end = page * PAGE_SIZE + featured;
         let first_request = self.remote_page == 1;
-        let rotate = self.is_explore() && self.remote_page == 1 && page == 1;
+
         while !self.remotes.is_empty()
-            && (self
+            && self
                 .apps
                 .iter()
                 .filter(|(_, app)| !self.excluded.contains(&app.id))
                 .count()
                 <= end
-                || (rotate && self.remote_page <= 2))
         {
             let results = fetch(&self.remotes, &self.query, self.remote_page);
             let mut remaining = Vec::new();
@@ -793,9 +792,39 @@ fn appstream_search(
     })
 }
 
-fn flathub_collection(runner: &Runner, key: &str, page: usize) -> Result<Value> {
+fn collection_url(key: &str, page: usize, size: usize) -> String {
     let (path, filters) = key.split_once('?').unwrap_or((key, ""));
-    let url = format!("{FLATHUB_API}/collection/{path}?page={page}&per_page={PAGE_SIZE}&{filters}");
+    format!("{FLATHUB_API}/collection/{path}?page={page}&per_page={size}&{filters}")
+}
+
+// Include the featured card and spare rows for apps already installed.
+const TRENDING_BATCH: usize = PAGE_SIZE + 12;
+
+pub fn cached_trending() -> Vec<CatalogApp> {
+    [TRENDING_BATCH, PAGE_SIZE]
+        .into_iter()
+        .find_map(|size| {
+            let bytes =
+                stale_store_response(&collection_url("trending", 1, size), 8 * 1024 * 1024)?;
+            let response: Value = serde_json::from_slice(&bytes).ok()?;
+            let apps: Vec<_> = response["hits"]
+                .as_array()?
+                .iter()
+                .filter_map(flathub_catalog_app)
+                .take(PAGE_SIZE)
+                .collect();
+            (!apps.is_empty()).then_some(apps)
+        })
+        .unwrap_or_default()
+}
+
+fn flathub_collection(runner: &Runner, key: &str, page: usize) -> Result<Value> {
+    let size = if key == "trending" {
+        TRENDING_BATCH
+    } else {
+        PAGE_SIZE
+    };
+    let url = collection_url(key, page, size);
     Ok(serde_json::from_slice(&fetch_with_timeout(
         runner,
         &url,
@@ -2096,6 +2125,29 @@ mod tests {
             .apps
             .iter()
             .any(|(_, app)| app.id == "org.example.Installed"));
+    }
+
+    #[test]
+    fn a_full_trending_batch_does_not_wait_for_a_second_request() {
+        let mut catalog =
+            CatalogSearch::new(vec![flathub_remote(Destination::User)], String::new());
+        let page = catalog
+            .fill_page(1, |_, _, number| {
+                assert_eq!(number, 1);
+                let apps = (0..TRENDING_BATCH)
+                    .map(|index| {
+                        flathub_catalog_app(&json!({"app_id":format!("org.example.App{index}")}))
+                            .unwrap()
+                    })
+                    .collect();
+                vec![Ok(CatalogPage {
+                    apps,
+                    has_next: true,
+                })]
+            })
+            .unwrap();
+        assert_eq!(page.apps.len(), PAGE_SIZE + 1);
+        assert!(page.has_next);
     }
 
     #[test]

@@ -84,10 +84,6 @@ fn main() -> glib::ExitCode {
         Some("PROGRAM_ID"),
     );
 
-    if !background_updates {
-        updates_ui::ensure_background_autostart();
-    }
-
     app.connect_startup(|_| {
         if let Some(display) = gtk::gdk::Display::default() {
             let css = gtk::CssProvider::new();
@@ -206,7 +202,11 @@ fn main() -> glib::ExitCode {
         app.connect_startup(search_provider::register);
         app.connect_startup(|_| {
             glib::MainContext::default().spawn_local(async {
-                let _ = gio::spawn_blocking(|| installer()?.recover_appimage_updates()).await;
+                let _ = gio::spawn_blocking(|| {
+                    updates_ui::ensure_background_autostart();
+                    Installer::new(Arc::new(|_| {}), None, None)?.recover_appimage_updates()
+                })
+                .await;
             });
         });
     }
@@ -296,11 +296,11 @@ fn launch_windows_shortcut(id: &str) -> Result<()> {
 
 fn installer() -> Result<Installer> {
     let logger: LogHandler = Arc::new(|_| {});
-    Installer::new(logger, None, None)
+    Installer::open(logger, None, None)
 }
 
 fn installer_with_output(logger: LogHandler) -> Result<Installer> {
-    Installer::new(logger, None, None)
+    Installer::open(logger, None, None)
 }
 
 fn build_home(app: &adw::Application) {
@@ -312,12 +312,72 @@ fn build_home(app: &adw::Application) {
     window.set_title(Some("Packlift"));
     window.set_default_size(1120, 760);
     attach_package_drop_target(app, &window);
-    if host_access_available() {
-        store_ui::show(app, &window);
-    } else {
-        render_home(app, &window);
-        window.present();
-    }
+    present_startup(&window, host_access_available, {
+        let app = app.clone();
+        move |window, host_access| {
+            if host_access {
+                store_ui::show(&app, window);
+            } else {
+                render_home(&app, window);
+            }
+        }
+    });
+}
+
+fn present_startup(
+    window: &adw::ApplicationWindow,
+    probe: impl FnOnce() -> bool + Send + 'static,
+    ready: impl FnOnce(&adw::ApplicationWindow, bool) + 'static,
+) {
+    let spinner = gtk::Spinner::new();
+    spinner.set_size_request(32, 32);
+    spinner.set_halign(gtk::Align::Center);
+    spinner.set_valign(gtk::Align::Center);
+    spinner.start();
+    window.set_content(Some(&spinner));
+    window.present();
+    let window = window.downgrade();
+    glib::MainContext::default().spawn_local(async move {
+        let access = gio::spawn_blocking(probe).await.unwrap_or(false);
+        if let Some(window) = window.upgrade() {
+            // A desktop search or a dropped file may have navigated elsewhere.
+            if window.is_visible()
+                && window.content().as_ref() == Some(spinner.upcast_ref::<gtk::Widget>())
+            {
+                ready(&window, access);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn startup_presents_the_window_before_the_host_probe_completes() {
+    with_gtk_test(|| {
+        let window = adw::ApplicationWindow::builder().build();
+        let (release, wait) = std::sync::mpsc::channel();
+        let finished = Rc::new(std::cell::Cell::new(false));
+        let result = finished.clone();
+        let event_loop = glib::MainLoop::new(None, false);
+        let done = event_loop.clone();
+        present_startup(
+            &window,
+            move || wait.recv_timeout(Duration::from_secs(3)).is_ok(),
+            move |_, access| {
+                result.set(access);
+                done.quit();
+            },
+        );
+        assert!(window.is_visible());
+        assert!(window.content().unwrap().is::<gtk::Spinner>());
+        assert!(!finished.get());
+        release.send(()).unwrap();
+        let timeout = event_loop.clone();
+        glib::timeout_add_local_once(Duration::from_secs(4), move || timeout.quit());
+        event_loop.run();
+        assert!(finished.get());
+        window.close();
+    });
 }
 
 fn attach_package_drop_target(app: &adw::Application, window: &adw::ApplicationWindow) {

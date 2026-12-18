@@ -494,6 +494,29 @@ impl StoreView {
         show_store_loading(&self.loading_screen, &self.scroll, true);
         self.loading_status.set_text(tr("Loading repositories…"));
         self.status.set_visible(false);
+        self.load_installed();
+        let view = self.clone();
+        background(store::cached_trending, move |apps| {
+            if view.busy.get()
+                && view.search_generation.get() <= 1
+                && view.search.text().is_empty()
+                && view.list.first_child().is_none()
+            {
+                let remote = store::flathub_remote(Destination::User);
+                let installed = view.installed.borrow();
+                for app in apps {
+                    if !installed.as_ref().is_some_and(|ids| ids.contains(&app.id)) {
+                        let color = app_color(&app.id);
+                        view.list
+                            .append(&app_card(&view.window, remote.clone(), app, color));
+                    }
+                }
+                if view.list.first_child().is_some() {
+                    view.discover_heading.set_visible(true);
+                    show_store_loading(&view.loading_screen, &view.scroll, false);
+                }
+            }
+        });
         let view = self.clone();
         background(
             move || worker().and_then(|runner| store::catalog_remotes(&runner, Destination::User)),
@@ -501,7 +524,6 @@ impl StoreView {
                 *view.remotes.borrow_mut() =
                     result.unwrap_or_else(|_| vec![store::flathub_remote(Destination::User)]);
                 view.new_search();
-                view.load_installed();
                 view.load_system_remotes();
             },
         );
@@ -616,7 +638,9 @@ impl StoreView {
         let explore = catalog_search.is_explore() && page == 1;
         self.category_tiles.set_visible(explore);
         self.categories.set_visible(explore);
-        if !keep_position {
+        let showing_cache =
+            explore && self.search_generation.get() == 1 && self.list.first_child().is_some();
+        if !keep_position && !showing_cache {
             self.clear_results();
             let adjustment = self.scroll.vadjustment();
             adjustment.set_value(adjustment.lower());
@@ -651,7 +675,8 @@ impl StoreView {
                                 results.apps.retain(|(_, app)| !installed.contains(&app.id));
                             }
                         }
-                        if keep_position {
+                        let replacing = view.list.first_child().is_some();
+                        if keep_position || replacing {
                             view.clear_results();
                         }
                         view.page.set(page);
@@ -702,7 +727,7 @@ impl StoreView {
                                     .append(&app_card(&view.window, remote, app, color));
                             }
                         }
-                        if explore && !keep_position {
+                        if explore && !keep_position && !replacing {
                             view.reveal_first_page(generation, first_icons);
                         }
                     }
@@ -733,7 +758,7 @@ impl StoreView {
             if view.search_generation.get() != generation || view.busy.get() {
                 return glib::ControlFlow::Break;
             }
-            if pending() && start.elapsed() < Duration::from_millis(1000) {
+            if pending() && start.elapsed() < Duration::from_millis(150) {
                 return glib::ControlFlow::Continue;
             }
             show_store_loading(&view.loading_screen, &view.scroll, false);

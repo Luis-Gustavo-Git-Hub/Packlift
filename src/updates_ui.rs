@@ -1126,9 +1126,9 @@ fn ensure_auto_update_timer(app: &gtk::Application) {
     if AUTO_UPDATE_TIMER_STARTED.with(|started| started.replace(true)) {
         return;
     }
-    migrate_schedule();
     let start = app.downgrade();
-    glib::idle_add_local_once(move || {
+    glib::MainContext::default().spawn_local(async move {
+        let _ = gio::spawn_blocking(migrate_schedule).await;
         if let Some(app) = start.upgrade() {
             schedule_due_updates(&app);
         }

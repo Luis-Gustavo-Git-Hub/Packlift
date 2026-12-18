@@ -722,15 +722,51 @@ fn rotate_log(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn probe_host(command: &mut Command, timeout: Duration) -> bool {
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_stuck_access_probe_falls_back_to_sandbox_mode() {
+    assert!(probe_host(
+        &mut Command::new("true"),
+        Duration::from_secs(2)
+    ));
+    assert!(!probe_host(
+        Command::new("sleep").arg("5"),
+        Duration::from_millis(30)
+    ));
+}
+
 pub fn host_access_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         !Path::new("/.flatpak-info").is_file()
             || (!cfg!(feature = "sandbox-only")
-                && Command::new("flatpak-spawn")
-                    .args(["--host", "/usr/bin/true"])
-                    .output()
-                    .is_ok_and(|output| output.status.success()))
+                && probe_host(
+                    Command::new("flatpak-spawn").args(["--host", "/usr/bin/true"]),
+                    Duration::from_secs(3),
+                ))
     })
 }
 

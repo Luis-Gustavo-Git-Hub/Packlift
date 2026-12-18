@@ -555,21 +555,30 @@ impl Installer {
         data: Option<PathBuf>,
         applications: Option<PathBuf>,
     ) -> Result<Self> {
+        let installer = Self::open(output, data, applications)?;
+        if host_access_available() {
+            installer.refresh_application_menu_entries();
+        }
+        Ok(installer)
+    }
+
+    /// Open the registry without repeating startup shortcut maintenance.
+    pub fn open(
+        output: crate::system::LogHandler,
+        data: Option<PathBuf>,
+        applications: Option<PathBuf>,
+    ) -> Result<Self> {
         let data = data.unwrap_or_else(packlift_data_dir);
         let applications =
             applications.unwrap_or_else(|| crate::system::data_home().join("applications"));
         let runner = Runner::new(Some(data.clone()), output)?;
         let registry = Registry::new(&data)?;
-        let installer = Self {
+        Ok(Self {
             data,
             applications,
             runner,
             registry,
-        };
-        if host_access_available() {
-            installer.refresh_application_menu_entries();
-        }
-        Ok(installer)
+        })
     }
 
     pub fn set_default_file_handler(&self) -> Result<()> {
@@ -3028,7 +3037,9 @@ fi"#
             if record["method"] != "local" {
                 continue;
             }
-            if let Some(image) = record["id"].as_str().and_then(|id| self.appimage_path(id)) {
+            if let Some(image) =
+                managed_appimage_path_for_record(&self.data, &record).filter(|path| path.is_file())
+            {
                 if let Err(error) = recover_appimage_stage(&image) {
                     self.runner
                         .write(&format!("Could not recover {}: {error}", image.display()));
@@ -8599,6 +8610,22 @@ mod tests {
                     "icon":"application-x-executable","argv":argv,"terminal":false}],
             }))
             .unwrap();
+
+        let reader = Installer::open(
+            Arc::new(|_| {}),
+            Some(root.join("data")),
+            Some(applications.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            reader.registry.apps().unwrap()[0]["exports"][0]["icon"],
+            "application-x-executable"
+        );
+        assert_eq!(
+            super::desktop_icon_name(&desktop).as_deref(),
+            Some("application-x-executable")
+        );
+        drop(reader);
 
         let installer = Installer::new(
             Arc::new(|_| {}),
