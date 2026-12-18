@@ -876,7 +876,10 @@ impl StoreView {
             if key == "category/Game" {
                 section.add_css_class("packlift-games-banner");
                 let games = gtk::Stack::new();
-                games.set_vhomogeneous(false);
+                games.set_transition_type(gtk::StackTransitionType::Crossfade);
+                games.set_transition_duration(150);
+                // Keep a stable height as the four grids finish out of order.
+                games.set_vhomogeneous(true);
                 let switcher = gtk::StackSwitcher::new();
                 switcher.set_stack(Some(&games));
                 switcher.set_halign(gtk::Align::Start);
@@ -1190,7 +1193,14 @@ fn load_discovery_preview<T: Send + 'static>(
     render: impl Fn(T) -> Option<gtk::Widget> + 'static,
     more: Option<gtk::Button>,
 ) {
-    panel.set_visible(false);
+    // Hiding a GtkStack child removes it from the switcher's selection model.
+    // Keep tab pages selectable and hide only the surrounding category.
+    let tab = panel
+        .parent()
+        .is_some_and(|parent| parent.is::<gtk::Stack>());
+    if !tab {
+        panel.set_visible(false);
+    }
     let section = section.downgrade();
     let panel_widget = panel.downgrade();
     let preview = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -1242,8 +1252,8 @@ fn load_discovery_preview<T: Send + 'static>(
                     return;
                 };
                 if let Some(data) = result {
-                    settled.set(true);
                     if let Some(content) = render(data) {
+                        settled.set(true);
                         let more = more.as_ref().and_then(glib::WeakRef::upgrade);
                         set_discovery_preview_state(
                             DiscoveryPreviewState::Loaded,
@@ -1266,6 +1276,14 @@ fn load_discovery_preview<T: Send + 'static>(
                             &retry,
                             more.as_ref(),
                         );
+                        if tab {
+                            retry.set_visible(true);
+                            if let Some(section) = section.upgrade() {
+                                section.set_visible(true);
+                            }
+                        } else {
+                            settled.set(true);
+                        }
                     }
                 } else {
                     let more = more.as_ref().and_then(glib::WeakRef::upgrade);
@@ -1275,6 +1293,9 @@ fn load_discovery_preview<T: Send + 'static>(
                         &retry,
                         more.as_ref(),
                     );
+                    if tab {
+                        retry.set_visible(true);
+                    }
                     let delay = retry_delay.get();
                     retry_delay.set((delay * 2).min(120));
                     schedule_category_retry_after(&retry, Duration::from_secs(delay));
@@ -1352,6 +1373,65 @@ mod discovery_preview_tests {
             glib::timeout_add_local_once(Duration::from_secs(2), move || timeout.quit());
             event_loop.run();
             assert!(section.is_visible());
+        });
+    }
+
+    #[test]
+    fn game_tabs_remain_selectable_while_their_grids_load() {
+        crate::with_gtk_test(|| {
+            let section = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            section.set_visible(false);
+            let stack = gtk::Stack::new();
+            section.append(&stack);
+            let tabs = ["games", "emulators", "launchers", "tools"];
+            let event_loop = glib::MainLoop::new(None, false);
+            let count = Rc::new(Cell::new(0));
+            for tab in tabs {
+                let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                stack.add_titled(&panel, Some(tab), tab);
+                let count = count.clone();
+                let done = event_loop.clone();
+                load_discovery_preview(
+                    &section,
+                    &panel,
+                    move || Ok(tab),
+                    move |name| {
+                        let grid = discovery_grid();
+                        grid.append(&gtk::Button::with_label(name));
+                        count.set(count.get() + 1);
+                        if count.get() == 4 {
+                            done.quit();
+                        }
+                        Some(grid.upcast())
+                    },
+                    None,
+                );
+            }
+            stack.set_visible_child_name("tools");
+            assert_eq!(stack.visible_child_name().as_deref(), Some("tools"));
+            let timeout = event_loop.clone();
+            glib::timeout_add_local_once(Duration::from_secs(4), move || timeout.quit());
+            event_loop.run();
+            assert_eq!(count.get(), 4);
+            assert_eq!(stack.visible_child_name().as_deref(), Some("tools"));
+            for tab in tabs {
+                stack.set_visible_child_name(tab);
+                let grid = stack
+                    .visible_child()
+                    .unwrap()
+                    .first_child()
+                    .unwrap()
+                    .last_child()
+                    .and_downcast::<gtk::FlowBox>()
+                    .unwrap();
+                let button = grid
+                    .child_at_index(0)
+                    .unwrap()
+                    .child()
+                    .and_downcast::<gtk::Button>()
+                    .unwrap();
+                assert_eq!(button.label().as_deref(), Some(tab));
+            }
         });
     }
 

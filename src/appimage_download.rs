@@ -498,16 +498,17 @@ mod tests {
     fn release_sources_read_gitlab_links_and_forgejo_downloads() {
         let url = "https://downloads.example.org/test.AppImage";
         let gitlab = serde_json::json!({
-            "tag_name": "2.0",
+            "tag_name": "2.0", "description":"Fixed bugs",
             "assets": {"links": [{"name": "test.AppImage", "direct_asset_url": url}]}
         });
         let forgejo = serde_json::json!({
-            "tag_name": "2.0",
+            "tag_name": "2.0", "body":"Fixed bugs",
             "assets": [{"name": "test.AppImage", "browser_download_url": url}]
         });
         for (kind, release) in [("gitlab", gitlab), ("forgejo", forgejo)] {
             let download = select_release(release, kind, "test.AppImage").unwrap();
             assert_eq!(download.version, "2.0");
+            assert_eq!(download.notes, "Fixed bugs");
             assert_eq!(download.url, url);
         }
         let static_download = static_version(

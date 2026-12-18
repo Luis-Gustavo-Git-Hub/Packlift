@@ -1172,7 +1172,7 @@ fn active_release_tag(record: &serde_json::Value) -> Option<&str> {
     let applied = &record["appimage_direct_version"];
     applied["source"]
         .as_str()
-        .filter(|source| !source.starts_with("https://"))?;
+        .filter(|source| source.contains('|'))?;
     applied["version"].as_str()
 }
 

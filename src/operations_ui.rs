@@ -1653,6 +1653,59 @@ mod tests {
     }
 
     #[test]
+    fn completed_appimage_keeps_its_notes_and_replaces_the_pending_version() {
+        crate::with_gtk_test(|| {
+            let pending = UpdateItem {
+                reference: "appimage/123".into(),
+                name: "Editor".into(),
+                previous: "1.0".into(),
+                target: "2.0".into(),
+                notes: "New tools".into(),
+                ..Default::default()
+            };
+            let applied = UpdateItem {
+                applied: true,
+                ..pending.clone()
+            };
+            let items = merge_flatpak_items(&[pending], &[applied]);
+            assert_eq!(items.len(), 1);
+            let restored = flatpak_items_from_history(&serde_json::json!(items));
+            assert_eq!(restored, items);
+            let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            render_update_items(&container, &restored);
+            let expander = container
+                .first_child()
+                .and_downcast::<gtk::Expander>()
+                .unwrap();
+            let row = expander.label_widget().unwrap();
+            assert!(row.first_child().unwrap().is::<gtk::Image>());
+            assert_eq!(
+                row.last_child()
+                    .unwrap()
+                    .last_child()
+                    .and_downcast::<gtk::Label>()
+                    .unwrap()
+                    .label(),
+                "1.0 → 2.0"
+            );
+            expander.set_expanded(true);
+            assert_eq!(
+                expander
+                    .child()
+                    .and_downcast::<gtk::Label>()
+                    .unwrap()
+                    .label(),
+                "New tools"
+            );
+            assert!(
+                runtime_name("org.freedesktop.Platform.GL.default/x86_64/24.08")
+                    .unwrap()
+                    .contains("OpenGL")
+            );
+        });
+    }
+
+    #[test]
     fn operations_render_each_flatpak_with_its_own_icon_and_name() {
         crate::with_gtk_test(|| {
             let container = gtk::Box::new(gtk::Orientation::Vertical, 4);
