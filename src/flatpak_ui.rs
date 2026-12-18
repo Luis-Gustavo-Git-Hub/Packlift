@@ -42,6 +42,30 @@ impl FilesystemSwitch {
     }
 }
 
+fn permission_columns() -> (gtk::FlowBox, [gtk::Box; 2]) {
+    let layout = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .min_children_per_line(1)
+        .max_children_per_line(2)
+        .column_spacing(16)
+        .row_spacing(16)
+        .build();
+    let widths = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+    let columns = std::array::from_fn(|_| {
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        column.set_width_request(300);
+        column.set_valign(gtk::Align::Start);
+        column.set_hexpand(true);
+        widths.add_widget(&column);
+        let child = gtk::FlowBoxChild::new();
+        child.set_focusable(false);
+        child.set_child(Some(&column));
+        layout.append(&child);
+        column
+    });
+    (layout, columns)
+}
+
 pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Box {
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
     let status = home_label(tr("Loading permissions…"), "dim-label");
@@ -64,9 +88,12 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
     let controls = gtk::Box::new(gtk::Orientation::Vertical, 16);
     controls.set_visible(false);
     panel.append(&controls);
+    let (layout, [left, right]) = permission_columns();
+    controls.append(&layout);
     let mut switches = Vec::new();
-    for (title, entries) in [
+    for (column, title, entries) in [
         (
+            &left,
             "Network and display",
             &[
                 (Access::Share, "network", "Network access"),
@@ -77,6 +104,7 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
             ][..],
         ),
         (
+            &right,
             "Audio and devices",
             &[
                 (Access::Socket, "pulseaudio", "Audio"),
@@ -89,6 +117,7 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
             ][..],
         ),
         (
+            &left,
             "System services",
             &[
                 (Access::Socket, "cups", "Printing"),
@@ -127,7 +156,7 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
             group.add(&switch.row);
             switches.push(switch);
         }
-        controls.append(&group);
+        column.append(&group);
     }
 
     let filesystem_group = adw::PreferencesGroup::builder()
@@ -153,7 +182,7 @@ pub(super) fn editor(window: &adw::ApplicationWindow, record: &Value) -> gtk::Bo
         switch
     })
     .collect::<Vec<_>>();
-    controls.append(&filesystem_group);
+    right.append(&filesystem_group);
     let filesystem_switches = Rc::new(filesystem_switches);
 
     let extra = adw::PreferencesGroup::new();
@@ -581,6 +610,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn permission_columns_wrap_without_recreating_the_switches() {
+        crate::with_gtk_test(|| {
+            let (layout, [left, right]) = permission_columns();
+            let toggle = adw::SwitchRow::builder()
+                .title("Network access")
+                .active(true)
+                .build();
+            left.append(&toggle);
+            right.append(
+                &adw::SwitchRow::builder()
+                    .title("Programs from other architectures")
+                    .build(),
+            );
+            let first = layout.child_at_index(0).unwrap();
+            let second = layout.child_at_index(1).unwrap();
+            for width in [960, 460, 960] {
+                let height = layout.measure(gtk::Orientation::Vertical, width).1;
+                layout.allocate(width, height, -1, None);
+                assert_eq!(
+                    first.allocation().y() == second.allocation().y(),
+                    width == 960
+                );
+                assert!(toggle.is_active());
+            }
+        });
+    }
+
+    #[test]
     fn permissions_editor_keeps_restore_defaults_without_a_save_button() {
         crate::with_gtk_test(|| {
             let window = adw::ApplicationWindow::builder().build();
@@ -601,6 +658,16 @@ mod tests {
                 .unwrap();
             assert_eq!(reset.label().as_deref(), Some(tr("Restore defaults…")));
             assert!(reset.next_sibling().is_none());
+            let columns = actions
+                .next_sibling()
+                .and_downcast::<gtk::FlowBox>()
+                .unwrap();
+            for index in 0..2 {
+                let column = columns.child_at_index(index).unwrap().child().unwrap();
+                let group = column.first_child().unwrap();
+                assert!(group.is::<adw::PreferencesGroup>());
+                assert!(group.next_sibling().unwrap().is::<adw::PreferencesGroup>());
+            }
         });
     }
 
