@@ -1125,6 +1125,33 @@ fn store_category_tile(
     button
 }
 
+// Reuse the actual first page used by the home grid, including searches
+// that cannot use the GET response cache. Never cache failures or empty pages.
+fn category_page(
+    collection: &'static str,
+    page: usize,
+    fetch: impl FnOnce() -> crate::Result<store::CatalogPage>,
+) -> crate::Result<store::CatalogPage> {
+    type Pages = HashMap<&'static str, (Instant, store::CatalogPage)>;
+    static FIRST_PAGES: LazyLock<std::sync::Mutex<Pages>> = LazyLock::new(Default::default);
+    if page != 1 {
+        return fetch();
+    }
+    if let Ok(mut cache) = FIRST_PAGES.lock() {
+        cache.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(600));
+        if let Some((_, cached)) = cache.get(collection) {
+            return Ok(cached.clone());
+        }
+    }
+    let result = fetch()?;
+    if !result.apps.is_empty() {
+        if let Ok(mut cache) = FIRST_PAGES.lock() {
+            cache.insert(collection, (Instant::now(), result.clone()));
+        }
+    }
+    Ok(result)
+}
+
 fn load_discovery_grid(
     section: &gtk::Box,
     panel: &gtk::Box,
@@ -1150,7 +1177,12 @@ fn load_discovery_grid(
     load_discovery_preview(
         section,
         panel,
-        move || Ok(store::discovery_page(&worker()?, collection, 1)?.apps),
+        move || {
+            Ok(category_page(collection, 1, || {
+                store::discovery_page(&worker()?, collection, 1)
+            })?
+            .apps)
+        },
         move |apps| {
             let tiles = discovery_grid();
             let featured = collection == "mobile"
@@ -1533,6 +1565,29 @@ mod discovery_preview_tests {
             assert!(!retry.is_visible());
             assert!(more.is_visible());
         });
+    }
+
+    #[test]
+    fn categories_reuse_loaded_cards_but_more_fetches_the_next_page() {
+        let fetch = || {
+            Ok(store::CatalogPage {
+                apps: vec![update_app("org.example.Editor")],
+                has_next: true,
+            })
+        };
+        category_page("test-category", 1, fetch).unwrap();
+        let cached = category_page("test-category", 1, || panic!("duplicate download")).unwrap();
+        assert!(cached.has_next);
+        assert_eq!(cached.apps[0].id, "org.example.Editor");
+        let next = category_page("test-category", 2, || {
+            Ok(store::CatalogPage {
+                apps: vec![update_app("org.example.Player")],
+                has_next: false,
+            })
+        })
+        .unwrap();
+        assert_eq!(next.apps[0].id, "org.example.Player");
+        assert!(!next.has_next);
     }
 
     #[test]
@@ -2244,6 +2299,7 @@ fn show_collection(
     let has_next = Rc::new(Cell::new(true));
     let busy = Rc::new(Cell::new(false));
     let failed_page = Rc::new(Cell::new(None));
+    let retry_delay = Rc::new(Cell::new(4_u64));
     let load = Rc::new({
         let (tiles, status, retry, loading, next_loading, more) = (
             tiles.downgrade(),
@@ -2298,6 +2354,7 @@ fn show_collection(
                 &status,
                 &retry,
             );
+            let retry_delay = retry_delay.clone();
             let failed_page = failed_page.clone();
             let (window, remote, page, has_next, busy) = (
                 window.clone(),
@@ -2308,12 +2365,15 @@ fn show_collection(
             );
             background(
                 move || {
-                    worker().and_then(|runner| store::discovery_page(&runner, collection, number))
+                    category_page(collection, number, || {
+                        store::discovery_page(&worker()?, collection, number)
+                    })
                 },
                 move |result| {
                     busy.set(false);
                     match result {
                         Ok(result) => {
+                            retry_delay.set(4);
                             page.set(number);
                             has_next.set(result.has_next);
                             let show_more = result.has_next;
@@ -2352,7 +2412,12 @@ fn show_collection(
                             );
                             status.set_tooltip_text(Some(&error.to_string()));
                             failed_page.set(Some(number));
-                            schedule_category_retry(&retry);
+                            status.set_text(tr("Could not load apps in this category."));
+                            status.set_visible(true);
+                            retry.set_visible(true);
+                            let delay = retry_delay.get();
+                            retry_delay.set((delay * 2).min(120));
+                            schedule_category_retry_after(&retry, Duration::from_secs(delay));
                         }
                     }
                 },

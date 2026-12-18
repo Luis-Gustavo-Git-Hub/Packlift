@@ -71,6 +71,7 @@ pub struct CatalogApp {
     pub icon: Option<CatalogIcon>,
 }
 
+#[derive(Clone)]
 pub struct CatalogPage {
     pub apps: Vec<CatalogApp>,
     pub has_next: bool,
@@ -793,6 +794,10 @@ fn appstream_search(
 }
 
 fn collection_url(key: &str, page: usize, size: usize) -> String {
+    let key = match key {
+        "social-apps" => "category/Network/subcategories?subcategory=InstantMessaging",
+        other => other,
+    };
     let (path, filters) = key.split_once('?').unwrap_or((key, ""));
     format!("{FLATHUB_API}/collection/{path}?page={page}&per_page={size}&{filters}")
 }
@@ -857,9 +862,6 @@ pub fn discovery_page(runner: &Runner, collection: &str, page: usize) -> Result<
 fn discovery_search_query(collection: &str) -> Option<&'static str> {
     match collection {
         "game-launchers" => Some("game launcher"),
-        // The Flathub collection API has no Social category. Search the store
-        // instead so the Socialize tile does not request an invalid endpoint.
-        "social-apps" => Some("social networking"),
         _ => None,
     }
 }
@@ -2116,12 +2118,26 @@ mod tests {
     }
 
     #[test]
-    fn social_store_collection_uses_search_instead_of_invalid_flathub_category() {
-        assert_eq!(
-            discovery_search_query("social-apps"),
-            Some("social networking")
-        );
-        assert_eq!(discovery_search_query("category/Social"), None);
+    fn category_tiles_use_the_requested_page_and_keep_their_filters() {
+        for collection in [
+            "category/Graphics",
+            "category/Office",
+            "category/Game",
+            "social-apps",
+            "category/Education",
+            "category/Development",
+        ] {
+            for page in [1, 2] {
+                let url = collection_url(collection, page, 24);
+                assert!(url.contains(&format!("?page={page}&per_page=24")));
+                if collection == "social-apps" {
+                    assert!(url.contains("/Network/subcategories?"));
+                    assert!(url.ends_with("subcategory=InstantMessaging"));
+                } else {
+                    assert!(url.contains(collection));
+                }
+            }
+        }
     }
 
     #[test]
