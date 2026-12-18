@@ -144,12 +144,13 @@ fn main() -> glib::ExitCode {
                  button.packlift-store-category:hover { border: 1px solid alpha(white, 0.42); }
                  box.packlift-store-category-icon-well { background: alpha(white, 0.18); border: 1px solid alpha(white, 0.20); border-radius: 12px; }
                  image.packlift-store-category-icon { color: inherit; }
-                 button.packlift-store-category-create { color: white; background-image: linear-gradient(120deg, #a13eb2, #2858ae); }
-                 button.packlift-store-category-work { color: #23364d; background-image: linear-gradient(120deg, #fff0b9, #f4d97c); }
-                 button.packlift-store-category-play { color: white; background-image: linear-gradient(120deg, #f2a06f, #a832b8, #5333a3); }
-                 button.packlift-store-category-socialize { color: white; background-image: linear-gradient(120deg, #dc2477, #e86b66); }
-                 button.packlift-store-category-learn { color: white; background-image: linear-gradient(120deg, #29c778, #138a64); }
-                 button.packlift-store-category-develop { color: white; background-image: linear-gradient(120deg, #55545f, #393840); }
+                 image.packlift-category-loading { padding: 22px; border-radius: 24px; }
+                 .packlift-store-category-create { color: white; background-image: linear-gradient(120deg, #a13eb2, #2858ae); }
+                 .packlift-store-category-work { color: #23364d; background-image: linear-gradient(120deg, #fff0b9, #f4d97c); }
+                 .packlift-store-category-play { color: white; background-image: linear-gradient(120deg, #f2a06f, #a832b8, #5333a3); }
+                 .packlift-store-category-socialize { color: white; background-image: linear-gradient(120deg, #dc2477, #e86b66); }
+                 .packlift-store-category-learn { color: white; background-image: linear-gradient(120deg, #29c778, #138a64); }
+                 .packlift-store-category-develop { color: white; background-image: linear-gradient(120deg, #55545f, #393840); }
                  .packlift-store-tint .dim-label { opacity: 0.87; }
                  button.packlift-store-card:hover { background: mix(@card_bg_color, @window_fg_color, 0.07); border-color: alpha(@window_fg_color, 0.28); }
                  button.packlift-store-card:focus-visible { border-color: @accent_color; }",

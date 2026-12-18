@@ -805,44 +805,7 @@ impl StoreView {
     fn build_categories(&self) {
         let remote = store::flathub_remote(Destination::User);
         let window = &self.window;
-        for (key, title, icon, style) in [
-            (
-                "category/Graphics",
-                "Create",
-                "applications-graphics-symbolic",
-                "create",
-            ),
-            (
-                "category/Office",
-                "Work",
-                "x-office-document-symbolic",
-                "work",
-            ),
-            (
-                "category/Game",
-                "Play",
-                "applications-games-symbolic",
-                "play",
-            ),
-            (
-                "social-apps",
-                "Socialize",
-                "chat-message-new-symbolic",
-                "socialize",
-            ),
-            (
-                "category/Education",
-                "Learn",
-                "accessories-dictionary-symbolic",
-                "learn",
-            ),
-            (
-                "category/Development",
-                "Develop",
-                "applications-engineering-symbolic",
-                "develop",
-            ),
-        ] {
+        for &(key, title, icon, style) in CATEGORY_TILES {
             self.category_tiles.append(&store_category_tile(
                 window, &remote, key, title, icon, style,
             ));
@@ -1082,6 +1045,80 @@ fn flow_box_child_count(list: &gtk::FlowBox) -> usize {
         count += 1;
     }
     count as usize
+}
+
+const CATEGORY_TILES: &[(&str, &str, &str, &str)] = &[
+    (
+        "category/Graphics",
+        "Create",
+        "applications-graphics-symbolic",
+        "create",
+    ),
+    (
+        "category/Office",
+        "Work",
+        "x-office-document-symbolic",
+        "work",
+    ),
+    (
+        "category/Game",
+        "Play",
+        "applications-games-symbolic",
+        "play",
+    ),
+    (
+        "social-apps",
+        "Socialize",
+        "chat-message-new-symbolic",
+        "socialize",
+    ),
+    (
+        "category/Education",
+        "Learn",
+        "accessories-dictionary-symbolic",
+        "learn",
+    ),
+    (
+        "category/Development",
+        "Develop",
+        "applications-engineering-symbolic",
+        "develop",
+    ),
+];
+
+fn collection_loading_screen(collection: &str, title: &str) -> gtk::Box {
+    let loading = gtk::Box::new(gtk::Orientation::Vertical, 16);
+    loading.set_halign(gtk::Align::Center);
+    loading.set_valign(gtk::Align::Center);
+    loading.set_vexpand(true);
+    loading.set_margin_top(36);
+    loading.set_margin_bottom(36);
+    let (icon, style) = CATEGORY_TILES
+        .iter()
+        .find(|tile| tile.0 == collection)
+        .map(|tile| (tile.2, tile.3))
+        .unwrap_or(("view-grid-symbolic", "create"));
+    let badge = gtk::Image::from_icon_name(icon);
+    badge.set_halign(gtk::Align::Center);
+    badge.set_pixel_size(44);
+    badge.add_css_class("packlift-category-loading");
+    badge.add_css_class(&format!("packlift-store-category-{style}"));
+    loading.append(&badge);
+    let heading = gtk::Label::new(Some(title));
+    heading.add_css_class("title-1");
+    heading.set_wrap(true);
+    heading.set_justify(gtk::Justification::Center);
+    loading.append(&heading);
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    line.set_halign(gtk::Align::Center);
+    let spinner = gtk::Spinner::new();
+    spinner.set_size_request(20, 20);
+    spinner.add_css_class("accent");
+    spinner.start();
+    line.append(&spinner);
+    line.append(&home_label(tr("Loading apps…"), "dim-label"));
+    loading.append(&line);
+    loading
 }
 
 fn store_category_tile(
@@ -1588,6 +1625,50 @@ mod discovery_preview_tests {
         .unwrap();
         assert_eq!(next.apps[0].id, "org.example.Player");
         assert!(!next.has_next);
+    }
+
+    #[test]
+    fn each_store_tile_has_a_matching_loading_screen() {
+        crate::with_gtk_test(|| {
+            assert_eq!(CATEGORY_TILES.len(), 6);
+            for &(key, title, icon, _) in CATEGORY_TILES {
+                let screen = collection_loading_screen(key, tr(title));
+                let badge = screen.first_child().and_downcast::<gtk::Image>().unwrap();
+                assert_eq!(badge.icon_name().as_deref(), Some(icon));
+                assert_eq!(
+                    badge
+                        .next_sibling()
+                        .and_downcast::<gtk::Label>()
+                        .unwrap()
+                        .label(),
+                    tr(title)
+                );
+                let line = screen.last_child().unwrap();
+                assert!(line.first_child().unwrap().property::<bool>("spinning"));
+                let stack = gtk::Stack::new();
+                stack.add_named(&screen, Some("loading"));
+                stack.add_named(&discovery_grid(), Some("apps"));
+                for state in [
+                    CollectionLoadState::LoadingFirstPage,
+                    CollectionLoadState::Ready,
+                    CollectionLoadState::LoadingNextPage,
+                ] {
+                    set_collection_load_state(
+                        state,
+                        &screen,
+                        &gtk::Box::new(gtk::Orientation::Vertical, 0),
+                        &gtk::Label::new(None),
+                        &gtk::Button::new(),
+                    );
+                    let expected = if matches!(state, CollectionLoadState::LoadingFirstPage) {
+                        "loading"
+                    } else {
+                        "apps"
+                    };
+                    assert_eq!(stack.visible_child_name().as_deref(), Some(expected));
+                }
+            }
+        });
     }
 
     #[test]
@@ -2245,23 +2326,18 @@ fn show_collection(
     section.set_margin_start(18);
     section.set_margin_end(18);
     section.set_vexpand(true);
-    let loading = gtk::Box::new(gtk::Orientation::Vertical, 14);
-    loading.set_halign(gtk::Align::Center);
-    loading.set_valign(gtk::Align::Center);
-    loading.set_vexpand(true);
-    loading.set_size_request(-1, 480);
-    let spinner = gtk::Spinner::new();
-    spinner.set_size_request(36, 36);
-    spinner.set_halign(gtk::Align::Center);
-    spinner.start();
-    loading.append(&spinner);
-    let loading_status = home_label(tr("Loading apps…"), "title-3");
-    loading_status.set_halign(gtk::Align::Center);
-    loading.append(&loading_status);
-    section.append(&loading);
+    let loading = collection_loading_screen(collection, title);
     let tiles = discovery_grid();
-    tiles.set_visible(false);
-    section.append(&tiles);
+    let pages = gtk::Stack::builder()
+        .transition_type(gtk::StackTransitionType::Crossfade)
+        .transition_duration(180)
+        .vhomogeneous(false)
+        .vexpand(true)
+        .build();
+    pages.add_named(&loading, Some("loading"));
+    pages.add_named(&tiles, Some("apps"));
+    tiles.set_valign(gtk::Align::Start);
+    section.append(&pages);
     let next_loading = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     next_loading.set_halign(gtk::Align::Center);
     let next_spinner = gtk::Spinner::new();
@@ -2379,7 +2455,6 @@ fn show_collection(
                             let show_more = result.has_next;
                             if number == 1 {
                                 tiles.remove_all();
-                                tiles.set_visible(true);
                             }
                             for (position, app) in result.apps.into_iter().enumerate() {
                                 let color = (number + position * 5) % APP_COLORS.len();
@@ -2458,7 +2533,13 @@ fn set_collection_load_state(
     status: &gtk::Label,
     retry: &gtk::Button,
 ) {
-    loading.set_visible(matches!(state, CollectionLoadState::LoadingFirstPage));
+    let first = matches!(state, CollectionLoadState::LoadingFirstPage);
+    if let Some(stack) = loading.parent().and_downcast::<gtk::Stack>() {
+        stack.set_visible_child_name(if first { "loading" } else { "apps" });
+        stack.set_vexpand(first);
+    } else {
+        loading.set_visible(first);
+    }
     next_loading.set_visible(matches!(state, CollectionLoadState::LoadingNextPage));
     status.set_visible(matches!(state, CollectionLoadState::Empty));
     retry.set_visible(false);
