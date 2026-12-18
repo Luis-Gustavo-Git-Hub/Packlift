@@ -2234,7 +2234,17 @@ fn package_identity(package: &Package, path: &Path) -> gtk::Box {
     title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     identity.append(&title);
 
-    let mut metadata = vec![package.kind.to_uppercase()];
+    // ZIP and TAR share the archive installer but have distinct display names.
+    let format = if package.kind == "tar"
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        "ZIP".to_owned()
+    } else {
+        package.kind.to_uppercase()
+    };
+    let mut metadata = vec![format];
     if !package.architecture.is_empty() {
         metadata.push(package.architecture.clone());
     }
@@ -3809,6 +3819,31 @@ mod package_review_tests {
             "GTK must keep the review body inside the original scrolled window"
         );
         assert!(fixture.body.first_child().is_some());
+    }
+
+    #[test]
+    fn package_review_distinguishes_portable_zips_from_tar_archives() {
+        with_gtk_test(|| {
+            let package = Package {
+                kind: "tar".into(),
+                name: "Example".into(),
+                ..Default::default()
+            };
+            for (name, expected) in [
+                ("Example.zip", "ZIP"),
+                ("Example.ZIP", "ZIP"),
+                ("Example.tar.gz", "TAR"),
+            ] {
+                let hero = package_identity(&package, Path::new(name));
+                let metadata = hero
+                    .last_child()
+                    .unwrap()
+                    .last_child()
+                    .and_downcast::<gtk::Label>()
+                    .unwrap();
+                assert_eq!(metadata.label(), expected);
+            }
+        });
     }
 
     #[test]

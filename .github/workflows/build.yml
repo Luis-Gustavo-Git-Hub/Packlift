@@ -119,11 +119,19 @@ jobs:
             exit 1
           '
       - name: Upload bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: Packlift-x86_64
+          archive: false
           path: Packlift-x86_64.flatpak
           if-no-files-found: error
+      - name: Download the standalone Flatpak for verification
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: Packlift-x86_64.flatpak
+          skip-decompress: true
+          path: ${{ runner.temp }}/verified
+      - name: Verify the download matches the installed bundle byte for byte
+        run: cmp Packlift-x86_64.flatpak "$RUNNER_TEMP/verified/Packlift-x86_64.flatpak"
 
   windows-games:
     runs-on: ubuntu-24.04
@@ -168,9 +176,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.sha }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: Packlift-x86_64
+          name: Packlift-x86_64.flatpak
+          skip-decompress: true
       - name: Publish the tested Flatpak
         env:
           GH_TOKEN: ${{ github.token }}
