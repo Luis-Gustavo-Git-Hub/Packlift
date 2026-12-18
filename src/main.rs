@@ -1438,6 +1438,15 @@ fn library_detail(
                 })
                 .is_some() =>
         {
+            if let Some(id) = record["id"].as_str() {
+                settings.append(&menu_shortcut_repair(
+                    id,
+                    current.clone(),
+                    detail_icon.clone(),
+                    row_icon,
+                    true,
+                ));
+            }
             let current = current.clone();
             settings.append(&updates_ui::appimage_settings(
                 window,
@@ -1467,6 +1476,7 @@ fn library_detail(
                     current.clone(),
                     detail_icon.clone(),
                     row_icon,
+                    false,
                 ));
             }
         }
@@ -1508,9 +1518,14 @@ fn menu_shortcut_repair(
     current: Rc<RefCell<Value>>,
     detail_icon: glib::WeakRef<gtk::Image>,
     row_icon: glib::WeakRef<gtk::Image>,
+    regenerate: bool,
 ) -> gtk::Box {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    let button = text_button(tr("Repair menu shortcut"));
+    let button = text_button(if regenerate {
+        tr("Regenerate icon")
+    } else {
+        tr("Repair menu shortcut")
+    });
     button.set_halign(gtk::Align::Start);
     let status = home_label("", "dim-label");
     status.set_visible(false);
@@ -1527,29 +1542,40 @@ fn menu_shortcut_repair(
         let app_id = app_id.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = gio::spawn_blocking(move || {
-                installer().and_then(|manager| manager.repair_local_menu_shortcut(&app_id))
+                installer().and_then(|manager| {
+                    if regenerate {
+                        manager.regenerate_appimage_icon(&app_id)
+                    } else {
+                        manager.repair_local_menu_shortcut(&app_id)
+                    }
+                })
             })
             .await;
             if let Some(button) = button.upgrade() {
                 button.set_sensitive(true);
             }
-            if let Some(status) = status_ref.upgrade() {
-                let message = match result {
-                    Ok(Ok(record)) => {
-                        if let Some(current) = current_ref.upgrade() {
-                            *current.borrow_mut() = record.clone();
-                        }
-                        for image in [detail_icon.upgrade(), row_icon.upgrade()]
-                            .into_iter()
-                            .flatten()
-                        {
-                            refresh_library_icon(&image, &record);
-                        }
-                        tr("Menu shortcut updated.").to_owned()
+            let message = match result {
+                Ok(Ok(record)) => {
+                    if let Some(current) = current_ref.upgrade() {
+                        *current.borrow_mut() = record.clone();
                     }
-                    Ok(Err(error)) => error.to_string(),
-                    Err(_) => tr("Could not update the menu shortcut.").to_owned(),
-                };
+                    for image in [detail_icon.upgrade(), row_icon.upgrade()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        refresh_library_icon(&image, &record);
+                    }
+                    if regenerate {
+                        tr("Icon regenerated.")
+                    } else {
+                        tr("Menu shortcut updated.")
+                    }
+                    .to_owned()
+                }
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => tr("Could not update the menu shortcut.").to_owned(),
+            };
+            if let Some(status) = status_ref.upgrade() {
                 status.set_label(&message);
                 status.set_visible(true);
             }

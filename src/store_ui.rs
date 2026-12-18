@@ -4575,3 +4575,68 @@ fn main_navigation_preserves_searches_in_both_directions() {
         window.close();
     });
 }
+
+fn update_app(reference: &str) -> CatalogApp {
+    let id = crate::flatpak_reference_parts(reference)
+        .map(|parts| parts.0)
+        .unwrap_or_default();
+    CatalogApp {
+        id: id.into(),
+        name: id.into(),
+        summary: String::new(),
+        reference: reference.into(),
+        icon: None,
+    }
+}
+
+pub(super) fn update_icon(reference: &str, origin: &str) -> gtk::Image {
+    let mut app = update_app(reference);
+    if origin == "flathub" || origin.is_empty() {
+        app.icon = Some(CatalogIcon::Flathub(None));
+    }
+    catalog_icon(&app, 36)
+}
+
+pub(super) fn load_update_notes(item: &crate::operations_ui::UpdateItem, label: &gtk::Label) {
+    let app = update_app(&item.reference);
+    let origin = item.origin.clone();
+    let target = item.target.clone();
+    let destination = if item.scope == "--system" {
+        Destination::System
+    } else {
+        Destination::User
+    };
+    label.set_text(tr("Loading release notes…"));
+    let label = label.downgrade();
+    background(
+        move || {
+            let runner = worker().ok()?;
+            let remote = if origin == "flathub" {
+                store::flathub_remote(destination)
+            } else {
+                store::remotes(&runner, destination)
+                    .ok()?
+                    .into_iter()
+                    .find(|remote| remote.name == origin)?
+            };
+            let details = store::app_details(&runner, &remote, &app).ok()?;
+            details
+                .releases
+                .into_iter()
+                .find(|release| {
+                    release.version.trim_start_matches('v') == target.trim_start_matches('v')
+                        && !release.notes.trim().is_empty()
+                })
+                .map(|release| release.notes)
+        },
+        move |result| {
+            if let Some(label) = label.upgrade() {
+                label.set_text(
+                    result
+                        .as_deref()
+                        .unwrap_or(tr("No release notes available for this version.")),
+                );
+            }
+        },
+    );
+}

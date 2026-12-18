@@ -10,6 +10,15 @@ pub struct UpdateGroup {
     pub scope: &'static str,
     pub origin: String,
     pub refs: Vec<String>,
+    pub versions: BTreeMap<String, VersionChange>,
+}
+
+#[derive(Clone, Default)]
+pub struct VersionChange {
+    pub previous: String,
+    pub target: String,
+    pub name: String,
+    pub commit: String,
 }
 
 pub struct PendingUpdates {
@@ -32,7 +41,10 @@ fn find_pending_updates(
     for scope in ["--user", "--system"] {
         let query =
             |verb: &str, columns: &str| ["flatpak", verb, scope, columns].map(str::to_owned);
-        let installed = capture(&query("list", "--columns=origin,ref,active:full,options"));
+        let installed = capture(&query(
+            "list",
+            "--columns=origin,ref,active:full,options,version,name",
+        ));
         let (installed, enabled) = match installed {
             Ok(installed) if installed.trim().is_empty() => {
                 checked_scopes += 1;
@@ -52,9 +64,10 @@ fn find_pending_updates(
         };
         checked_scopes += 1;
         let enabled: BTreeSet<_> = enabled.lines().map(str::trim).collect();
+        let mut metadata = BTreeMap::new();
         let mut origins = BTreeMap::<&str, BTreeMap<&str, (&str, &str)>>::new();
         for line in installed.lines() {
-            let mut columns = line.splitn(4, '\t').map(str::trim);
+            let mut columns = line.splitn(6, '\t').map(str::trim);
             if let (Some(origin), Some(reference)) = (columns.next(), columns.next()) {
                 if enabled.contains(origin) {
                     let active = columns.next().unwrap_or_default();
@@ -64,6 +77,13 @@ fn find_pending_updates(
                         .split(',')
                         .find_map(|option| option.trim().strip_prefix("alt-id="))
                         .unwrap_or_default();
+                    metadata.insert(
+                        ref_without_kind(reference),
+                        (
+                            columns.next().unwrap_or_default(),
+                            columns.next().unwrap_or_default(),
+                        ),
+                    );
                     origins
                         .entry(origin)
                         .or_default()
@@ -77,17 +97,18 @@ fn find_pending_updates(
                 "remote-ls",
                 scope,
                 "--updates",
-                "--columns=ref,commit",
+                "--columns=ref,commit,version",
                 "--",
                 origin,
             ]
             .map(str::to_owned);
             match capture(&args) {
                 Ok(output) => {
+                    let mut versions = BTreeMap::new();
                     let pending: BTreeSet<_> = output
                         .lines()
                         .filter_map(|line| {
-                            let mut columns = line.split_whitespace();
+                            let mut columns = line.split('\t').map(str::trim);
                             let reference = columns.next()?;
                             let (active, alt_id) = refs.get(ref_without_kind(reference))?;
                             if !reference.starts_with("app/") && !reference.starts_with("runtime/")
@@ -96,16 +117,36 @@ fn find_pending_updates(
                             }
                             // Older Flatpak versions report current OCI refs as
                             // updates by comparing the image digest to the OSTree commit.
-                            let already_installed = columns.next().is_some_and(|remote| {
-                                commit_matches(active, remote) || commit_matches(alt_id, remote)
-                            });
-                            (!already_installed).then(|| reference.to_owned())
+                            let remote = columns.next().unwrap_or_default();
+                            if commit_matches(active, remote) || commit_matches(alt_id, remote) {
+                                return None;
+                            }
+                            let (old, name) = metadata[ref_without_kind(reference)];
+                            let new = columns.next().unwrap_or_default();
+                            let display = |version: &str, commit: &str| {
+                                if version.is_empty() || old == new {
+                                    commit.chars().take(12).collect::<String>()
+                                } else {
+                                    version.to_owned()
+                                }
+                            };
+                            versions.insert(
+                                reference.to_owned(),
+                                VersionChange {
+                                    previous: display(old, active),
+                                    target: display(new, remote),
+                                    name: name.to_owned(),
+                                    commit: remote.to_owned(),
+                                },
+                            );
+                            Some(reference.to_owned())
                         })
                         .collect();
                     if !pending.is_empty() {
                         result.groups.push(UpdateGroup {
                             scope,
                             origin: origin.into(),
+                            versions,
                             refs: pending.into_iter().collect(),
                         });
                     }
@@ -118,6 +159,28 @@ fn find_pending_updates(
         return Err(PackliftError::Message(result.failed_remotes.join("\n")));
     }
     Ok(result)
+}
+
+pub fn target_installed(list: &str, reference: &str, change: &VersionChange) -> bool {
+    list.lines().any(|line| {
+        let mut fields = line.split('\t').map(str::trim);
+        let current = fields.next().unwrap_or_default();
+        if ref_without_kind(current) != ref_without_kind(reference) {
+            return false;
+        }
+        let commit = fields.next().unwrap_or_default();
+        let version = fields.next().unwrap_or_default();
+        let options = fields.next().unwrap_or_default();
+        commit_matches(commit, &change.commit)
+            || options
+                .split(',')
+                .filter_map(|option| option.trim().strip_prefix("alt-id="))
+                .any(|alt| commit_matches(alt, &change.commit))
+            || (!version.is_empty()
+                && version == change.target
+                && change.previous != change.target
+                && change.commit.is_empty())
+    })
 }
 
 fn commit_matches(local: &str, remote: &str) -> bool {
@@ -473,13 +536,13 @@ mod tests {
             let words: Vec<_> = args.iter().map(String::as_str).collect();
             match words.as_slice() {
                 ["flatpak", "list", "--user", ..] => Ok(String::new()),
-                ["flatpak", "list", "--system", "--columns=origin,ref,active:full,options"] => Ok(concat!(
+                ["flatpak", "list", "--system", "--columns=origin,ref,active:full,options,version,name"] => Ok(concat!(
                     "fedora\torg.gnome.Calculator/x86_64/stable\t123456789abcdef0\tsystem,alt-id=a1b2c3d4e5f6,current\n",
                     "fedora\torg.fedoraproject.Platform/x86_64/f45\t123456789abcdef0\tsystem,alt-id=1234abcd5678\n",
                     "fedora\torg.gnome.Papers/x86_64/stable\t123456789abcdef0\tsystem,current\n",
                 ).into()),
                 ["flatpak", "remotes", "--system", "--columns=name"] => Ok("fedora\n".into()),
-                ["flatpak", "remote-ls", "--system", "--updates", "--columns=ref,commit", "--", "fedora"] => Ok(concat!(
+                ["flatpak", "remote-ls", "--system", "--updates", "--columns=ref,commit,version", "--", "fedora"] => Ok(concat!(
                     "app/org.gnome.Calculator/x86_64/stable\ta1b2c3d4e5f6\n",
                     "runtime/org.fedoraproject.Platform/x86_64/f45\t1234abcd5679\n",
                     "app/org.gnome.Papers/x86_64/stable\t123456789abc\n",
@@ -503,23 +566,38 @@ mod tests {
             match words.as_slice() {
                 ["flatpak", "list", "--user", ..] => Ok(concat!(
                     "offline\torg.example.Offline/x86_64/stable\n",
-                    "flathub\torg.example.User/x86_64/stable\n",
+                    "flathub\torg.example.User/x86_64/stable\t123456789abc\tuser\t1.2\tExample App\n",
                     "packlift-origin\torg.example.Bundle/x86_64/stable\n",
                 ).into()),
                 ["flatpak", "list", "--system", ..] => Ok("flathub\torg.example.System/x86_64/24.08\n".into()),
                 ["flatpak", "remotes", "--user", "--columns=name"] => Ok("offline\nflathub\n".into()),
                 ["flatpak", "remotes", "--system", "--columns=name"] => Ok("flathub\n".into()),
-                ["flatpak", "remote-ls", "--user", "--updates", "--columns=ref,commit", "--", "offline"] => broken(),
-                ["flatpak", "remote-ls", "--user", "--updates", "--columns=ref,commit", "--", "flathub"] => Ok(concat!(
-                    "app/org.example.User/x86_64/stable\n",
+                ["flatpak", "remote-ls", "--user", "--updates", "--columns=ref,commit,version", "--", "offline"] => broken(),
+                ["flatpak", "remote-ls", "--user", "--updates", "--columns=ref,commit,version", "--", "flathub"] => Ok(concat!(
+                    "app/org.example.User/x86_64/stable\tabcdef012345\t1.3\n",
                     "app/org.example.Unrelated/x86_64/stable\n",
                 ).into()),
-                ["flatpak", "remote-ls", "--system", "--updates", "--columns=ref,commit", "--", "flathub"] => Ok("runtime/org.example.System/x86_64/24.08\n".into()),
+                ["flatpak", "remote-ls", "--system", "--updates", "--columns=ref,commit,version", "--", "flathub"] => Ok("runtime/org.example.System/x86_64/24.08\n".into()),
                 _ => panic!("unexpected query: {args:?}"),
             }
         }).unwrap();
         assert_eq!(updates.failed_remotes, ["--user: offline"]);
         assert_eq!(updates.groups.len(), 2);
+        let change = &updates.groups[0].versions["app/org.example.User/x86_64/stable"];
+        assert_eq!(change.name, "Example App");
+        assert_eq!(change.previous, "1.2");
+        assert_eq!(change.target, "1.3");
+        let reference = &updates.groups[0].refs[0];
+        assert!(target_installed(
+            "org.example.User/x86_64/stable\tabcdef0123456789\t1.3",
+            reference,
+            change
+        ));
+        assert!(!target_installed(
+            "org.example.User/x86_64/stable\t123456789abc\t1.2",
+            reference,
+            change
+        ));
         assert_eq!(updates.groups[0].scope, "--user");
         assert_eq!(
             updates.groups[0].refs,
@@ -550,6 +628,7 @@ mod tests {
             scope,
             origin: origin.into(),
             refs: vec![reference.into()],
+            versions: BTreeMap::new(),
         };
         let groups = [
             group("--user", "broken", "app/org.example.Broken/x86_64/stable"),

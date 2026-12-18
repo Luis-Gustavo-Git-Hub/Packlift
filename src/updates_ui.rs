@@ -47,6 +47,7 @@ enum Backend {
 
 #[derive(Clone)]
 struct AppImageUpdate {
+    item: operations_ui::UpdateItem,
     id: String,
     path: std::path::PathBuf,
     source: Option<String>,
@@ -947,7 +948,7 @@ fn apply_automatic_flatpaks(log: LogHandler) -> Result<()> {
         let pending = flatpak::pending_updates(&runner);
         record_last_check(source, now_epoch());
         let pending = pending?;
-        flatpak::install_updates(&runner, &pending.groups, true)?;
+        install_flatpaks(&runner, &pending.groups, true)?;
         if !pending.failed_remotes.is_empty() {
             return Err(PackliftError::Message(pending.failed_remotes.join("\n")));
         }
@@ -1221,6 +1222,20 @@ fn check_appimages(runner: &Runner) -> Result<Available> {
             }
         }
         let name = app["name"].as_str().unwrap_or("AppImage");
+        let item = operations_ui::UpdateItem {
+            reference: format!("appimage/{id}"),
+            name: name.to_owned(),
+            icon: app["exports"][0]["icon"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            previous: active_release_tag(&app)
+                .map(str::to_owned)
+                .or_else(|| extracted_appimage_version(&path.with_file_name("payload")))
+                .or_else(|| app["version"].as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            ..Default::default()
+        };
         let source = match normalize_appimage_source(
             app["appimage_update_source"].as_str().unwrap_or_default(),
         ) {
@@ -1238,7 +1253,13 @@ fn check_appimages(runner: &Runner) -> Result<Available> {
             match resolve_direct(runner, source) {
                 Ok(download) if !direct_version_matches(&app, source, &download.version) => {
                     names.push(name.to_owned());
+                    let mut item = item;
+                    if source.contains('|') {
+                        item.target.clone_from(&download.version);
+                        item.notes.clone_from(&download.notes);
+                    }
                     updates.push(AppImageUpdate {
+                        item,
                         id: id.to_owned(),
                         path,
                         source: Some(source.to_owned()),
@@ -1262,6 +1283,7 @@ fn check_appimages(runner: &Runner) -> Result<Available> {
             continue;
         }
         let target = AppImageUpdate {
+            item,
             id: id.to_owned(),
             path,
             source,
@@ -1332,6 +1354,63 @@ fn check_appimages(runner: &Runner) -> Result<Available> {
         unsupported,
         supported,
     })
+}
+
+fn flatpak_items(groups: &[UpdateGroup]) -> Vec<operations_ui::UpdateItem> {
+    let mut items = Vec::new();
+    for group in groups {
+        for reference in &group.refs {
+            let change = group.versions.get(reference).cloned().unwrap_or_default();
+            items.push(operations_ui::UpdateItem {
+                reference: reference.clone(),
+                name: if change.name.is_empty() {
+                    crate::flatpak_app_name(reference)
+                } else {
+                    change.name
+                },
+                previous: change.previous,
+                target: change.target,
+                origin: group.origin.clone(),
+                scope: group.scope.into(),
+                ..Default::default()
+            });
+        }
+    }
+    items
+}
+
+fn install_flatpaks(runner: &Runner, groups: &[UpdateGroup], noninteractive: bool) -> Result<()> {
+    let mut items = flatpak_items(groups);
+    operations_ui::report_items(items.clone());
+    let result = flatpak::install_updates(runner, groups, noninteractive);
+    for scope in ["--user", "--system"] {
+        if !groups.iter().any(|group| group.scope == scope) {
+            continue;
+        }
+        let Ok(list) = runner.capture(
+            &command(&[
+                "flatpak",
+                "list",
+                scope,
+                "--columns=ref,active:full,version,options",
+            ]),
+            false,
+        ) else {
+            continue;
+        };
+        for item in items.iter_mut().filter(|item| item.scope == scope) {
+            let Some(change) = groups
+                .iter()
+                .filter(|group| group.scope == scope)
+                .find_map(|group| group.versions.get(&item.reference))
+            else {
+                continue;
+            };
+            item.applied = flatpak::target_installed(&list, &item.reference, change);
+        }
+    }
+    operations_ui::report_items(items);
+    result
 }
 
 fn check_all_flatpaks(runner: &Runner) -> Result<Available> {
@@ -1406,7 +1485,7 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
     let runner = Runner::new(None, log)?;
     match backend {
         Backend::System(updater) => install_system_update(&runner, *updater, noninteractive)?,
-        Backend::Flatpaks(groups) => flatpak::install_updates(&runner, groups, noninteractive)?,
+        Backend::Flatpaks(groups) => install_flatpaks(&runner, groups, noninteractive)?,
         Backend::AppImages(updater, paths) => {
             let registry = packlift::system::Registry::new(&runner.data)?;
             let records = registry.apps()?;
@@ -1444,6 +1523,7 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
                     }
                     return Err(close_running_appimage());
                 }
+                operations_ui::report_items(vec![target.item.clone()]);
                 runner.write("Applying AppImage update");
                 let applied = replace_appimage(
                     &runner,
@@ -1489,7 +1569,18 @@ fn apply_with_mode(backend: &Backend, log: LogHandler, noninteractive: bool) -> 
                     },
                 )?;
                 if applied {
+                    let mut item = target.item.clone();
+                    item.applied = true;
+                    if item.target.is_empty() {
+                        item.target =
+                            extracted_appimage_version(&target.path.with_file_name("payload"))
+                                .unwrap_or_default();
+                    }
                     let mut record = app.clone();
+                    if !item.target.is_empty() {
+                        record["version"] = serde_json::json!(item.target);
+                    }
+                    operations_ui::report_items(vec![item]);
                     record["appimage_icon_quality_version"] = serde_json::Value::Null;
                     record["appimage_direct_version"] = target.download.as_ref().map_or(
                         serde_json::Value::Null,
@@ -1947,7 +2038,7 @@ struct Section {
     source: Source,
     status: gtk::Label,
     last_checked: gtk::Label,
-    details: gtk::Label,
+    details: gtk::Box,
     warning: gtk::Label,
     update: gtk::Button,
     busy: Cell<bool>,
@@ -1992,8 +2083,7 @@ impl Section {
         group.append(&status);
         let last_checked = home_label(&last_check_time(source), "dim-label");
         last_checked.add_css_class("caption");
-        let details = home_label("", "caption");
-        details.set_selectable(true);
+        let details = gtk::Box::new(gtk::Orientation::Vertical, 8);
         details.set_visible(false);
         group.append(&details);
         let warning = home_label("", "dim-label");
@@ -2223,16 +2313,14 @@ impl Section {
                 self.status.set_text(&status);
                 self.status
                     .set_visible(result.available || partial || self.source != Source::Flatpaks);
-                let mut lines = result.packages.iter().take(8).cloned().collect::<Vec<_>>();
-                if result.packages.len() > 8 {
-                    lines.push(
-                        tr("And {count} more")
-                            .replace("{count}", &(result.packages.len() - 8).to_string()),
-                    );
-                }
-                self.details.set_text(&lines.join("\n"));
-                self.details
-                    .set_visible(!lines.is_empty() && matches!(self.source, Source::AppImages));
+                let items = match &result.backend {
+                    Backend::Flatpaks(groups) => flatpak_items(groups),
+                    Backend::AppImages(_, apps) => {
+                        apps.iter().map(|target| target.item.clone()).collect()
+                    }
+                    Backend::System(_) => Vec::new(),
+                };
+                operations_ui::render_update_items(&self.details, &items);
                 self.update.set_visible(should_show_update_button(
                     self.source,
                     result.available,
@@ -2863,6 +2951,7 @@ mod flatpak_update_tests {
                     scope: "--user",
                     origin: "flathub".into(),
                     refs: vec!["app/org.example.App/x86_64/stable".into()],
+                    versions: Default::default(),
                 }]),
                 packages: vec!["org.example.App".into()],
                 runtime_updates: 0,
@@ -3009,6 +3098,7 @@ mod appimage_tests {
     #[test]
     fn appimage_check_and_apply_use_the_same_custom_source() {
         let mut target = AppImageUpdate {
+            item: Default::default(),
             id: "0123456789abcdef0123".into(),
             path: "/tmp/file with spaces.AppImage".into(),
             source: Some("zsync|https://example.com/app.AppImage.zsync".into()),

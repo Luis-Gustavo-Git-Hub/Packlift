@@ -613,3 +613,10 @@ Background update checks are active|Busca de atualizações em segundo plano ati
 Clear filters|Limpar filtros|Borrar filtros|Сбросить фильтры|清除筛选条件
 Extract this archive first, then open the .flatpak file inside to install or update the app.|Extraia o arquivo compactado e abra o arquivo .flatpak que está dentro dele para instalar ou atualizar o aplicativo.|Extrae el archivo y abre el .flatpak que contiene para instalar o actualizar la aplicación.|Распакуйте архив и откройте файл .flatpak для установки или обновления приложения.|请先解压，然后打开其中的 .flatpak 文件以安装或更新应用。
 Starting Packlift…|Iniciando o Packlift…|Iniciando Packlift…|Запуск Packlift…|正在启动 Packlift…
+Regenerate icon|Regenerar ícone|Regenerar icono|Обновить значок|重新生成图标
+Icon regenerated.|Ícone regenerado.|Icono regenerado.|Значок обновлён.|图标已重新生成。
+Release notes|Notas da atualização|Notas de la actualización|Примечания к выпуску|发行说明
+Loading release notes…|Carregando notas da atualização…|Cargando notas de la actualización…|Загрузка примечаний к выпуску…|正在加载发行说明…
+No release notes available for this version.|Sem notas disponíveis para esta versão.|No hay notas para esta versión.|Нет примечаний для этой версии.|此版本没有发行说明。
+Unknown|Desconhecida|Desconocida|Неизвестно|未知
+Target version|Versão de destino|Versión de destino|Целевая версия|目标版本

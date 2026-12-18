@@ -87,6 +87,7 @@ fn release_parts(source: &str) -> Option<(&str, &str, &str, &str)> {
 pub struct DirectDownload {
     pub url: String,
     pub version: String,
+    pub notes: String,
     pub size: Option<u64>,
     pub checksum: Option<String>,
     pub checksum_url: Option<String>,
@@ -181,6 +182,7 @@ fn ftp_static_version(source: &str, headers: &str) -> Result<DirectDownload> {
         ));
     };
     Ok(DirectDownload {
+        notes: String::new(),
         url: source.into(),
         size: Some(size),
         version: format!("ftp:{modified}:{size}"),
@@ -228,6 +230,7 @@ fn static_version(source: &str, headers: &str) -> Result<DirectDownload> {
         .map(|tag| format!("If-Match: {tag}"))
         .or_else(|| modified.map(|date| format!("If-Unmodified-Since: {date}")));
     Ok(DirectDownload {
+        notes: String::new(),
         url: source.into(),
         version,
         size,
@@ -299,6 +302,14 @@ fn select_release(release: Value, kind: &str, pattern: &str) -> Result<DirectDow
         .and_then(asset_url);
     Ok(DirectDownload {
         version: tag.into(),
+        notes: release["body"]
+            .as_str()
+            .or_else(|| release["description"].as_str())
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(16384)
+            .collect(),
         size: asset["size"].as_u64(),
         url,
         checksum,

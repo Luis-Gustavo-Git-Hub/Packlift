@@ -2540,7 +2540,7 @@ fi"#
             }
             let mut updated = record.clone();
             let result = if appimage && appimage_icon_needs_refresh(&record) {
-                self.refresh_appimage_icon(&mut updated)
+                self.refresh_appimage_icon(&mut updated, false)
                     .and_then(|()| self.sync_app_menu_entry(&mut updated))
             } else if local_linux_app {
                 self.refresh_local_linux_icon(&mut updated)
@@ -2563,7 +2563,7 @@ fi"#
         }
     }
 
-    fn refresh_appimage_icon(&self, app: &mut Value) -> Result<()> {
+    fn refresh_appimage_icon(&self, app: &mut Value, required: bool) -> Result<()> {
         let identifier = app["id"]
             .as_str()
             .ok_or_else(|| PackliftError::Message("Invalid AppImage identifier.".into()))?
@@ -2590,9 +2590,40 @@ fi"#
             {
                 entry["icon"] = json!(icon);
             }
+        } else if required {
+            return Err(PackliftError::Message(
+                "No usable icon was found in this AppImage.".into(),
+            ));
         }
         app["appimage_icon_quality_version"] = json!(APPIMAGE_ICON_QUALITY_VERSION);
         Ok(())
+    }
+
+    pub fn regenerate_appimage_icon(&self, id: &str) -> Result<Value> {
+        let _operation = operation(&self.data)?;
+        let mut app = self
+            .registry
+            .apps()?
+            .into_iter()
+            .find(|a| {
+                a["id"] == id
+                    && a["method"] == "local"
+                    && a["exports"][0].is_object()
+                    && managed_appimage_path_for_record(&self.data, a).is_some_and(|path| {
+                        path.is_file() && path.parent() == a["directory"].as_str().map(Path::new)
+                    })
+            })
+            .ok_or_else(|| PackliftError::Message("Installed AppImage not found.".into()))?;
+        let export = app["sandbox_only"] != true;
+        if export && !host_access_available() {
+            return Err(PackliftError::HostAccessRequired);
+        }
+        self.refresh_appimage_icon(&mut app, true)?;
+        if export {
+            self.sync_app_menu_entry(&mut app)?;
+        }
+        self.registry.save(&app)?;
+        Ok(app)
     }
 
     pub fn repair_local_menu_shortcut(&self, id: &str) -> Result<Value> {
@@ -7851,6 +7882,21 @@ mod tests {
         assert!(fs::read_to_string(entry["desktop"].as_str().unwrap())
             .unwrap()
             .contains(&format!("Icon={menu}\n")));
+        fs::remove_file(entry["icon"].as_str().unwrap()).unwrap();
+        fs::remove_file(menu).unwrap();
+        let repaired = installer
+            .regenerate_appimage_icon("12345678901234567890")
+            .unwrap();
+        let export = &repaired["exports"][0];
+        assert_eq!(
+            fs::read(export["icon"].as_str().unwrap()).unwrap(),
+            png.as_slice()
+        );
+        let refreshed = export["linux_menu_icon"].as_str().unwrap();
+        assert_eq!(fs::read(refreshed).unwrap(), png.as_slice());
+        assert!(fs::read_to_string(export["desktop"].as_str().unwrap())
+            .unwrap()
+            .contains(&format!("Icon={refreshed}\n")));
         fs::remove_dir_all(root).unwrap();
     }
 
