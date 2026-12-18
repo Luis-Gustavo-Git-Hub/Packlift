@@ -344,7 +344,12 @@ fn loading_screen(message: &str) -> (gtk::Box, gtk::Label) {
     }
     logo.set_pixel_size(112);
     brand.append(&logo);
-    let title = gtk::Label::new(Some("Packlift"));
+    let title = gtk::Label::new(Some(concat!(
+        "Packlift ",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_MINOR")
+    )));
     title.add_css_class("title-1");
     brand.append(&title);
     screen.append(&brand);
@@ -408,6 +413,25 @@ fn startup_presents_the_window_before_the_host_probe_completes() {
         let screen = window.content().and_downcast::<gtk::Box>().unwrap();
         let brand = screen.first_child().unwrap();
         assert!(brand.is_visible());
+        let version = env!("CARGO_PKG_VERSION");
+        let metadata = include_str!("../data/io.github.luis_gustavo_git_hub.Packlift.metainfo.xml");
+        assert!(metadata
+            .split_once("<release version=\"")
+            .unwrap()
+            .1
+            .starts_with(&format!("{version}\"")));
+        assert_eq!(
+            brand
+                .last_child()
+                .and_downcast::<gtk::Label>()
+                .unwrap()
+                .label(),
+            format!(
+                "Packlift {}.{}",
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                env!("CARGO_PKG_VERSION_MINOR")
+            )
+        );
         let logo = brand.first_child().and_downcast::<gtk::Image>().unwrap();
         assert!(logo.paintable().is_some());
         let line = screen.last_child().unwrap();
@@ -3461,6 +3485,10 @@ fn settings_dialog(window: &adw::ApplicationWindow) {
     content.set_margin_bottom(12);
     content.set_margin_start(12);
     content.set_margin_end(12);
+    content.append(&home_label(
+        concat!("Packlift ", env!("CARGO_PKG_VERSION")),
+        "title-3",
+    ));
     let choices = gtk::DropDown::from_strings(&["Wine", tr("GE-Proton (automatic)")]);
     choices.update_property(&[gtk::accessible::Property::Label(tr(
         "Default Windows runtime",

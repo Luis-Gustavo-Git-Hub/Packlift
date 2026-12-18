@@ -22,6 +22,12 @@
   <url type="homepage">https://github.com/Luis-Gustavo-Git-Hub/Packlift</url>
   <url type="bugtracker">https://github.com/Luis-Gustavo-Git-Hub/Packlift/issues</url>
   <releases>
+    <release version="1.0.0" date="2026-12-18" type="stable">
+      <description>
+        <p>Switch between the store and your library, browse game categories and regenerate AppImage icons.</p>
+        <p>Track Flatpak and AppImage updates with version changes and release notes when available.</p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-11-21" type="stable">
       <description>
         <p>Update the application ID used by the Flatpak, desktop launcher and file associations.</p>

@@ -16,7 +16,7 @@ Packlift is a GTK4 and libadwaita app for installing Linux packages and adding W
 
 ## Install Packlift
 
-Download `Packlift-x86_64.flatpak` and its SHA-256 checksum from [GitHub Releases](https://github.com/Luis-Gustavo-Git-Hub/Packlift/releases/latest). For the current application ID, see the [v0.1.1 Flatpak manifest](https://github.com/Luis-Gustavo-Git-Hub/Packlift/blob/v0.1.1/io.github.luis_gustavo_git_hub.Packlift.json). The release workflow builds the bundle from the exact tagged commit. Install it with:
+Download `Packlift-x86_64.flatpak` and its SHA-256 checksum from [GitHub Releases](https://github.com/Luis-Gustavo-Git-Hub/Packlift/releases/latest). For the current application ID, see the [Flatpak manifest](io.github.luis_gustavo_git_hub.Packlift.json). The release workflow builds the bundle from the exact tagged commit. Install it with:
 
 ```sh
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
