@@ -482,23 +482,7 @@ fn search_result_is_current(result_generation: u64, current_generation: u64) -> 
 }
 
 fn store_loading_screen() -> (gtk::Box, gtk::Label) {
-    let screen = gtk::Box::new(gtk::Orientation::Vertical, 22);
-    screen.add_css_class("packlift-store-loading");
-    screen.set_hexpand(true);
-    screen.set_vexpand(true);
-    screen.set_valign(gtk::Align::Center);
-
-    let heading = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    heading.set_halign(gtk::Align::Center);
-    let spinner = gtk::Spinner::new();
-    spinner.set_size_request(24, 24);
-    spinner.start();
-    heading.append(&spinner);
-    let status = home_label(tr("Searching the store…"), "title-3");
-    heading.append(&status);
-    screen.append(&heading);
-
-    (screen, status)
+    crate::loading_screen(tr("Searching the store…"))
 }
 
 fn show_store_loading(screen: &gtk::Box, scroll: &gtk::ScrolledWindow, loading: bool) {

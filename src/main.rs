@@ -327,17 +327,49 @@ fn build_home(app: &adw::Application) {
     });
 }
 
+fn loading_screen(message: &str) -> (gtk::Box, gtk::Label) {
+    let screen = gtk::Box::new(gtk::Orientation::Vertical, 20);
+    screen.set_hexpand(true);
+    screen.set_vexpand(true);
+    screen.set_valign(gtk::Align::Center);
+    screen.set_halign(gtk::Align::Center);
+    let brand = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let bytes = glib::Bytes::from_static(include_bytes!(
+        "../data/io.github.luis_gustavo_git_hub.Packlift.png"
+    ));
+    let logo = gtk::Image::from_icon_name(APP_ID);
+    if let Ok(texture) = gtk::gdk::Texture::from_bytes(&bytes) {
+        logo.set_paintable(Some(&texture));
+    }
+    logo.set_pixel_size(112);
+    brand.append(&logo);
+    let title = gtk::Label::new(Some("Packlift"));
+    title.add_css_class("title-1");
+    brand.append(&title);
+    screen.append(&brand);
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    line.set_halign(gtk::Align::Center);
+    let spinner = gtk::Spinner::new();
+    spinner.set_size_request(20, 20);
+    spinner.add_css_class("accent");
+    spinner.start();
+    line.append(&spinner);
+    let status = home_label(message, "dim-label");
+    status.set_max_width_chars(38);
+    line.append(&status);
+    screen.append(&line);
+    // Later searches use just the compact status line.
+    screen.connect_unmap(move |_| brand.set_visible(false));
+    (screen, status)
+}
+
 fn present_startup(
     window: &adw::ApplicationWindow,
     probe: impl FnOnce() -> bool + Send + 'static,
     ready: impl FnOnce(&adw::ApplicationWindow, bool) + 'static,
 ) {
-    let spinner = gtk::Spinner::new();
-    spinner.set_size_request(32, 32);
-    spinner.set_halign(gtk::Align::Center);
-    spinner.set_valign(gtk::Align::Center);
-    spinner.start();
-    window.set_content(Some(&spinner));
+    let (screen, _) = loading_screen(tr("Starting Packlift…"));
+    window.set_content(Some(&screen));
     window.present();
     let window = window.downgrade();
     glib::MainContext::default().spawn_local(async move {
@@ -345,7 +377,7 @@ fn present_startup(
         if let Some(window) = window.upgrade() {
             // A desktop search or a dropped file may have navigated elsewhere.
             if window.is_visible()
-                && window.content().as_ref() == Some(spinner.upcast_ref::<gtk::Widget>())
+                && window.content().as_ref() == Some(screen.upcast_ref::<gtk::Widget>())
             {
                 ready(&window, access);
             }
@@ -372,7 +404,24 @@ fn startup_presents_the_window_before_the_host_probe_completes() {
             },
         );
         assert!(window.is_visible());
-        assert!(window.content().unwrap().is::<gtk::Spinner>());
+        let screen = window.content().and_downcast::<gtk::Box>().unwrap();
+        let brand = screen.first_child().unwrap();
+        assert!(brand.is_visible());
+        let logo = brand.first_child().and_downcast::<gtk::Image>().unwrap();
+        assert!(logo.paintable().is_some());
+        let line = screen.last_child().unwrap();
+        assert!(line
+            .first_child()
+            .and_downcast::<gtk::Spinner>()
+            .unwrap()
+            .property::<bool>("spinning"));
+        assert_eq!(
+            line.last_child()
+                .and_downcast::<gtk::Label>()
+                .unwrap()
+                .label(),
+            tr("Starting Packlift…")
+        );
         assert!(!finished.get());
         release.send(()).unwrap();
         let timeout = event_loop.clone();
