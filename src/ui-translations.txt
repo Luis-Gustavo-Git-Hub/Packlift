@@ -620,3 +620,5 @@ No release notes available for this version.|Sem notas disponíveis para esta ve
 Unknown|Desconhecida|Desconocida|Неизвестно|未知
 Target version|Versão de destino|Versión de destino|Целевая версия|目标版本
 Regenerating icon…|Regenerando ícone…|Regenerando icono…|Обновление значка…|正在重新生成图标…
+Confirmed updates: {count} of {total}|Atualizações confirmadas: {count} de {total}|Actualizaciones confirmadas: {count} de {total}|Подтверждено обновлений: {count} из {total}|已确认更新 {count} 项，共 {total} 项
+No version changes confirmed|Nenhuma mudança de versão confirmada|No se confirmó ningún cambio de versión|Изменения версий не подтверждены|没有确认版本更改

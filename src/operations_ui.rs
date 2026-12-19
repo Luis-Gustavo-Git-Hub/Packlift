@@ -104,6 +104,37 @@ fn is_update_title(title: &str) -> bool {
     .contains(&title)
 }
 
+fn empty_app_check(entry: &Operation) -> bool {
+    entry.phase == Phase::Done
+        && entry.flatpak_items.is_empty()
+        && [
+            tr("Automatic Flatpak updates"),
+            tr("Automatic AppImage updates"),
+            "Automatic Flatpak updates",
+            "Automatic AppImage updates",
+            "Atualizações automáticas de Flatpak",
+            "Atualizações automáticas de AppImage",
+        ]
+        .contains(&entry.title.as_str())
+}
+
+fn completion_summary(entry: &Operation) -> String {
+    if entry.flatpak_items.is_empty() {
+        return tr("Completed").into();
+    }
+    let count = entry
+        .flatpak_items
+        .iter()
+        .filter(|item| item.applied)
+        .count();
+    if count == 0 {
+        return tr("No version changes confirmed").into();
+    }
+    tr("Confirmed updates: {count} of {total}")
+        .replace("{count}", &count.to_string())
+        .replace("{total}", &entry.flatpak_items.len().to_string())
+}
+
 fn operation_history_path() -> PathBuf {
     packlift_data_dir().join("operations-history.json")
 }
@@ -351,6 +382,12 @@ fn phase(id: u64, action: impl FnOnce(&mut Operation)) {
     let should_persist = HISTORY.with_borrow_mut(|history| {
         if let Some(entry) = history.iter_mut().find(|entry| entry.id == id) {
             action(entry);
+            // A background check without a transaction is already shown as
+            // "Last checked" on the Updates page. Keep failures and real changes.
+            if empty_app_check(entry) {
+                history.retain(|operation| operation.id != id);
+                return false;
+            }
             entry.is_update && matches!(entry.phase, Phase::Done | Phase::Failed | Phase::Canceled)
         } else {
             false
@@ -1045,10 +1082,9 @@ pub(super) fn panel() -> gtk::Box {
             let active = history
                 .iter()
                 .filter(|entry| matches!(entry.phase, Phase::Running | Phase::Queued));
-            let recent = history
-                .iter()
-                .rev()
-                .filter(|entry| !matches!(entry.phase, Phase::Running | Phase::Queued));
+            let recent = history.iter().rev().filter(|entry| {
+                !matches!(entry.phase, Phase::Running | Phase::Queued) && !empty_app_check(entry)
+            });
             let entries = active.chain(recent).collect::<Vec<_>>();
             let next = entries
                 .iter()
@@ -1259,7 +1295,7 @@ fn rebuild(list: &gtk::Box, entries: &[&Operation]) -> Option<RunningCard> {
                 card.append(&button);
             }
             Phase::Done => {
-                card.append(&home_label(tr("Completed"), "dim-label"));
+                card.append(&home_label(&completion_summary(entry), "dim-label"));
                 append_finished_at(&card, entry);
                 append_flatpak_items(&card, entry);
             }
@@ -1595,6 +1631,33 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn checks_do_not_look_like_installs_or_hide_failures() {
+        let mut entry = Operation {
+            id: 1,
+            title: tr("Automatic Flatpak updates").into(),
+            phase: Phase::Done,
+            progress: Progress::PREPARING,
+            error: String::new(),
+            flatpak_items: vec![],
+            finished_at: Some(1),
+            is_update: true,
+            cancellation: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(empty_app_check(&entry));
+        entry.phase = Phase::Failed;
+        assert!(!empty_app_check(&entry));
+        entry.phase = Phase::Done;
+        entry.flatpak_items.push(UpdateItem::default());
+        assert!(!empty_app_check(&entry));
+        assert_eq!(
+            completion_summary(&entry),
+            tr("No version changes confirmed")
+        );
+        entry.flatpak_items[0].applied = true;
+        assert!(completion_summary(&entry).contains('1'));
     }
 
     #[test]
