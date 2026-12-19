@@ -593,6 +593,9 @@ impl StoreView {
                 let initial_len = view.remotes.borrow().len();
                 if remotes.len() != initial_len {
                     *view.remotes.borrow_mut() = remotes;
+                    if !view.search.text().trim().is_empty() {
+                        view.new_search();
+                    }
                     let remotes = view.remotes.borrow().clone();
                     if let Some(search) = view.catalog_search.borrow_mut().as_mut() {
                         search.add_remotes(&remotes);
@@ -4256,6 +4259,39 @@ fn bind_install_menu(
     repository.connect_selected_notify(update);
 }
 
+#[test]
+fn repository_switch_selects_only_the_requested_toolbox_package() {
+    crate::with_gtk_test(|| {
+        use packlift::distributions::{choices, Distribution};
+        let repository = gtk::DropDown::from_strings(&[]);
+        let install = gtk::MenuButton::new();
+        let selected = Rc::new(Cell::new(None));
+        let result = selected.clone();
+        bind_install_menu(
+            &repository,
+            &install,
+            &Distribution::Fedora.remote(),
+            choices("org.videolan.VLC"),
+            move |remote, app| {
+                assert_eq!(app.reference, "vlc");
+                result.set(remote.distribution);
+            },
+        );
+        assert_eq!(repository.model().unwrap().n_items(), 2);
+        repository.set_selected(1);
+        let options = install.popover().unwrap().child().unwrap();
+        let button = options
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .and_downcast::<gtk::Button>()
+            .unwrap();
+        assert!(button.next_sibling().is_none());
+        button.emit_clicked();
+        assert_eq!(selected.get(), Some(Distribution::Ubuntu));
+    });
+}
+
 fn install_scope_popover(
     source: &InstallSource,
     install_app: impl Fn(Remote, CatalogApp) + Clone + 'static,
@@ -4289,7 +4325,21 @@ fn install_scope_popover(
         } else {
             tr("Unavailable from this repository.")
         };
-        let button = scope_option(label, icon, description);
+        let button = if let Some(distro) = source.remote.distribution {
+            let Some((_, app)) = choice else { continue };
+            scope_option(
+                tr("Install in Toolbx"),
+                "package-x-generic-symbolic",
+                &format!(
+                    "{} · flatapk-{}\n{}",
+                    app.reference,
+                    distro.family(),
+                    tr("Downloads the container if needed.")
+                ),
+            )
+        } else {
+            scope_option(label, icon, description)
+        };
         button.set_sensitive(available);
         if let Some((remote, candidate)) = choice.clone() {
             let install_app = install_app.clone();
@@ -4336,6 +4386,11 @@ fn install_store_app(
         &format!("{} · {}", tr("Installing program"), candidate.name),
         Some(progress),
         move |log| {
+            if let Some(distro) = source.distribution {
+                return crate::installer_with_output(log)?
+                    .install_catalog_package(distro, &candidate.id, &candidate.reference, false)
+                    .map(Some);
+            }
             let runner = Runner::new(None, log)?;
             store::install(&runner, &source, &candidate)?;
             let scope = match source.destination {

@@ -119,3 +119,14 @@ Packlift rejects special files and archive links that point outside the program 
 ## License
 
 GPL-3.0-only. See [LICENSE](LICENSE).
+
+### Repository search
+
+Store searches combine Flatpak remotes with a bundled desktop application index
+from Fedora 43 AppStream and Ubuntu 24.04 main and universe (amd64 DEP-11).
+Matching desktop IDs share a card. Choose the repository in the app details.
+RPM and DEB installs require host access, Toolbx and rootless Podman. Packlift
+uses DNF inside flatapk-fedora and APT inside flatapk-ubuntu. The first install
+may download a container. Toolbx shares your home directory with the host.
+Package availability depends on the configured repositories and architecture.
+Refresh the snapshot with `python3 tools/catalog.py` using bsdtar and PyYAML.

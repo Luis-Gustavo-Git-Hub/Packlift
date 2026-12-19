@@ -1347,7 +1347,7 @@ impl Installer {
             "wine" => self.install_windows_program(package, runtime, &machine),
             "flatpak" => self.install_flatpak(package),
             "local" => self.install_local(package, &machine),
-            "native" | "toolbox" => self.install_system_package(package, &plan, false),
+            "native" | "toolbox" => self.install_system_package(package, &plan, false, None),
             _ => Err(PackliftError::Message(
                 "Unsupported package installation plan.".into(),
             )),
@@ -1661,11 +1661,61 @@ impl Installer {
         Ok(records)
     }
 
+    fn package_version(&self, manager: &str, target: &str, container: &str) -> Result<String> {
+        let query = match manager {
+            "apt" => vec!["dpkg-query", "-W", "-f=${Version}", target],
+            "dnf" | "zypper" => vec!["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", target],
+            _ => vec!["pacman", "-Q", target],
+        };
+        let current = package_capture(
+            &self.runner,
+            container,
+            &query.into_iter().map(String::from).collect::<Vec<_>>(),
+        )?;
+        Ok(current.trim().into())
+    }
+
+    pub fn install_catalog_package(
+        &self,
+        distro: crate::distributions::Distribution,
+        id: &str,
+        reference: &str,
+        repair: bool,
+    ) -> Result<Value> {
+        if !host_access_available() {
+            return Err(PackliftError::HostAccessRequired);
+        }
+        let app = distro
+            .resolve(id, reference)
+            .filter(|_| valid_package_identifier(reference))
+            .ok_or_else(|| PackliftError::Message("Unknown repository package.".into()))?;
+        let (kind, manager) = match distro {
+            crate::distributions::Distribution::Fedora => ("rpm", "dnf"),
+            crate::distributions::Distribution::Ubuntu => ("deb", "apt"),
+        };
+        let package = Package {
+            kind: kind.into(),
+            name: app.name,
+            identifier: app.reference,
+            digest: sha256_bytes(format!("catalog:{}:{}", distro.family(), reference).as_bytes())?,
+            architecture: std::env::consts::ARCH.into(),
+            ..Default::default()
+        };
+        let plan = crate::core::Plan {
+            method: "toolbox".into(),
+            manager: manager.into(),
+            family: distro.family().into(),
+            ..Default::default()
+        };
+        self.install_system_package(&package, &plan, repair, Some(&app.id))
+    }
+
     fn install_system_package(
         &self,
         package: &Package,
         plan: &crate::core::Plan,
         repair: bool,
+        catalog_id: Option<&str>,
     ) -> Result<Value> {
         let _operation = operation(&self.data)?;
         self.runner.write(if plan.method == "toolbox" {
@@ -1678,7 +1728,11 @@ impl Installer {
         } else {
             String::new()
         };
-        let target = package_target(package, &plan.manager);
+        let target = if catalog_id.is_some() {
+            package.identifier.clone()
+        } else {
+            package_target(package, &plan.manager)
+        };
         let identifier = short_hash(&format!("{}:{}", package.kind, package.digest))?;
         let directory = self.data.join("installed").join(&identifier);
         let pending = directory.join("pending-install.json");
@@ -1691,17 +1745,8 @@ impl Installer {
                 "This system package is already installed.".into(),
             ));
         }
-        if installed && !repair {
-            let query = match plan.manager.as_str() {
-                "apt" => vec!["dpkg-query", "-W", "-f=${Version}", &target],
-                "dnf" | "zypper" => vec!["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", &target],
-                _ => vec!["pacman", "-Q", &target],
-            };
-            let current = package_capture(
-                &self.runner,
-                &container,
-                &query.into_iter().map(String::from).collect::<Vec<_>>(),
-            )?;
+        if installed && !repair && catalog_id.is_none() {
+            let current = self.package_version(&plan.manager, &target, &container)?;
             if current.split_whitespace().last() != Some(package.version.as_str()) {
                 return Err(PackliftError::Message("The installed version changed since the interrupted operation. Review the package before retrying.".into()));
             }
@@ -1734,8 +1779,12 @@ fi"#
                     ],
                 )?;
             }
-            let source = package.path.to_string_lossy().into_owned();
-            if !container.is_empty() {
+            let source = if catalog_id.is_some() {
+                target.clone()
+            } else {
+                package.path.to_string_lossy().into_owned()
+            };
+            if catalog_id.is_none() && !container.is_empty() {
                 package_capture(&self.runner, &container, &["test".into(), "-r".into(), source.clone()])
                     .map_err(|_| PackliftError::Message(format!(
                         "The {container} container cannot read the package at {source}. Put it in your home folder and reopen it."
@@ -1862,7 +1911,12 @@ fi"#
         }
         self.runner.write("Creating application menu shortcuts");
         let exports = self.write_exports(&identifier, &launchers, "Utility")?;
-        let app = json!({"id":identifier,"name":package.name,"version":package.version,"architecture":package.architecture,
+        let version = if catalog_id.is_some() {
+            self.package_version(&plan.manager, &target, &container)?
+        } else {
+            package.version.clone()
+        };
+        let app = json!({"catalog_id":catalog_id,"id":identifier,"name":package.name,"version":version,"architecture":package.architecture,
             "method":plan.method,"manager":plan.manager,"target":target,"container":container,
             "source":package.path,"digest":package.digest,"directory":directory,"exports":exports});
         self.registry.save(&app)?;
@@ -1871,6 +1925,20 @@ fi"#
     }
 
     pub fn repair_container_app(&self, app: &Value) -> Result<Value> {
+        if let Some(id) = app["catalog_id"].as_str() {
+            use crate::distributions::Distribution;
+            let distro = match app["container"].as_str() {
+                Some("flatapk-fedora") => Distribution::Fedora,
+                Some("flatapk-ubuntu") => Distribution::Ubuntu,
+                _ => return Err(PackliftError::Message("Unknown Toolbx container.".into())),
+            };
+            return self.install_catalog_package(
+                distro,
+                id,
+                app["target"].as_str().unwrap_or_default(),
+                true,
+            );
+        }
         let path = Path::new(app["source"].as_str().unwrap_or(""));
         let (mut package, mut plan) = self.probe(path)?;
         if app["method"] != "toolbox" || app["digest"].as_str() != Some(package.digest.as_str()) {
@@ -1901,7 +1969,7 @@ fi"#
         plan.family = family.into();
         plan.method = "toolbox".into();
         plan.manager = app["manager"].as_str().unwrap_or("").into();
-        self.install_system_package(&package, &plan, true)
+        self.install_system_package(&package, &plan, true, None)
     }
 
     fn immutable_host(&self) -> Result<bool> {

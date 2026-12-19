@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     core::{PackliftError, Result},
+    distributions::{self, Distribution},
     system::{host_access_available, operation, Runner},
 };
 
@@ -44,6 +45,7 @@ pub struct Remote {
     pub url: String,
     pub destination: Destination,
     pub flathub: bool,
+    pub distribution: Option<Distribution>,
 }
 
 impl Remote {
@@ -352,6 +354,7 @@ pub fn flathub_remote(destination: Destination) -> Remote {
         url: FLATHUB_REPO.into(),
         destination,
         flathub: true,
+        distribution: None,
     }
 }
 
@@ -374,7 +377,10 @@ pub struct CatalogSearch {
 }
 
 impl CatalogSearch {
-    pub fn new(remotes: Vec<Remote>, query: String) -> Self {
+    pub fn new(mut remotes: Vec<Remote>, query: String) -> Self {
+        if !query.trim().is_empty() {
+            remotes.extend([Distribution::Fedora.remote(), Distribution::Ubuntu.remote()]);
+        }
         Self {
             query,
             remotes,
@@ -458,7 +464,7 @@ impl CatalogSearch {
                         }
                         self.apps.extend(results.apps.into_iter().filter_map(|app| {
                             self.seen
-                                .insert(app.id.clone())
+                                .insert(app.id.trim_end_matches(".desktop").to_ascii_lowercase())
                                 .then(|| (remote.clone(), app))
                         }));
                     }
@@ -511,7 +517,8 @@ pub fn install_choices(
     destination: Destination,
 ) -> Vec<(Remote, CatalogApp)> {
     let mut remotes = remotes(runner, destination).unwrap_or_default();
-    if source.destination == destination
+    if source.distribution.is_none()
+        && source.destination == destination
         && !remotes
             .iter()
             .any(|remote| remote.name == source.name && remote.url == source.url)
@@ -519,6 +526,14 @@ pub fn install_choices(
         remotes.insert(0, source.clone());
     }
     remotes.sort_by_key(|remote| !(remote.url == source.url && remote.name == source.name));
+    let distro_choices = if destination == Destination::User {
+        distributions::choices(&app.id)
+    } else {
+        Vec::new()
+    };
+    if !valid_app_id(&app.id) {
+        return distro_choices;
+    }
     remotes
         .into_iter()
         .filter_map(|remote| {
@@ -573,6 +588,7 @@ pub fn install_choices(
                 },
             ))
         })
+        .chain(distro_choices)
         .collect()
 }
 
@@ -632,12 +648,16 @@ fn configured_remotes(
                 url: url.into(),
                 destination,
                 flathub,
+                distribution: None,
             })
         })
         .collect())
 }
 
 pub fn search(runner: &Runner, remote: &Remote, query: &str, page: usize) -> Result<CatalogPage> {
+    if let Some(distro) = remote.distribution {
+        return Ok(distro.search(query, page, PAGE_SIZE));
+    }
     if remote.flathub {
         let response = if query.is_empty() {
             flathub_collection(runner, "trending", page)
@@ -693,6 +713,7 @@ fn appstream_search(
     let query = query.to_lowercase();
     let mut seen = HashSet::new();
     let mut matches = Vec::new();
+    let mut loaded = false;
     for arch in ["x86_64", "aarch64", "i386", "arm"] {
         let path = root.join(arch).join("active/appstream.xml.gz");
         let bytes = match runner.capture_bytes_limited(
@@ -717,13 +738,14 @@ fn appstream_search(
         let Ok(document) = roxmltree::Document::parse(&xml) else {
             continue;
         };
+        loaded = true;
         for component in document
             .descendants()
             .filter(|node| node.has_tag_name("component"))
         {
             if component
                 .attribute("type")
-                .is_some_and(|kind| kind != "desktop")
+                .is_some_and(|kind| !matches!(kind, "desktop" | "desktop-application"))
             {
                 continue;
             }
@@ -783,6 +805,9 @@ fn appstream_search(
                 icon: None,
             });
         }
+    }
+    if !loaded {
+        return Err(PackliftError::Message("AppStream is unavailable.".into()));
     }
     matches.sort_by_cached_key(|app| (search_rank(app, &query), app.name.to_lowercase()));
     let start = page.saturating_sub(1) * PAGE_SIZE;
@@ -1178,6 +1203,12 @@ fn search_remote_list(output: &str, query: &str, page: usize) -> Result<CatalogP
 }
 
 pub fn app_details(runner: &Runner, remote: &Remote, app: &CatalogApp) -> Result<AppDetails> {
+    if remote.distribution.is_some() {
+        return Ok(AppDetails {
+            description: app.summary.clone(),
+            ..Default::default()
+        });
+    }
     if !valid_app_id(&app.id) {
         return Ok(AppDetails::default());
     }
@@ -1653,6 +1684,11 @@ fn details_from_appstream(xml: &str, app: &CatalogApp) -> Result<AppDetails> {
 }
 
 pub fn install(runner: &Runner, remote: &Remote, app: &CatalogApp) -> Result<()> {
+    if remote.distribution.is_some() {
+        return Err(PackliftError::Message(
+            "Expected a Flatpak repository.".into(),
+        ));
+    }
     if !host_access_available() {
         return Err(PackliftError::HostAccessRequired);
     }
@@ -2138,6 +2174,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn one_search_card_for_flatpak_rpm_and_deb() {
+        let mut search = CatalogSearch::new(vec![flathub_remote(Destination::User)], "VLC".into());
+        let page = search
+            .fill_page(1, |sources, query, page| {
+                sources
+                    .iter()
+                    .map(|remote| {
+                        if let Some(distro) = remote.distribution {
+                            Ok(distro.search(query, page, PAGE_SIZE))
+                        } else {
+                            search_remote_list("org.videolan.VLC/x86_64/stable\tVLC", query, page)
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap();
+        let hits = page
+            .apps
+            .iter()
+            .filter(|(_, app)| app.id == "org.videolan.VLC")
+            .collect::<Vec<_>>();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].0.flathub);
+        assert_eq!(distributions::choices(&hits[0].1.id).len(), 2);
     }
 
     #[test]

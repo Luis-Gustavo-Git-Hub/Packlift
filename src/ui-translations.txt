@@ -622,3 +622,5 @@ Target version|Versão de destino|Versión de destino|Целевая верси�
 Regenerating icon…|Regenerando ícone…|Regenerando icono…|Обновление значка…|正在重新生成图标…
 Confirmed updates: {count} of {total}|Atualizações confirmadas: {count} de {total}|Actualizaciones confirmadas: {count} de {total}|Подтверждено обновлений: {count} из {total}|已确认更新 {count} 项，共 {total} 项
 No version changes confirmed|Nenhuma mudança de versão confirmada|No se confirmó ningún cambio de versión|Изменения версий не подтверждены|没有确认版本更改
+Install in Toolbx|Instalar no Toolbx|Instalar en Toolbx|Установить в Toolbx|在 Toolbx 中安装
+Downloads the container if needed.|Baixa o contêiner se necessário.|Descarga el contenedor si es necesario.|При необходимости загрузит контейнер.|如有需要将下载容器。
