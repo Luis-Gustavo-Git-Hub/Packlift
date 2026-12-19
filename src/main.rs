@@ -494,6 +494,61 @@ fn render_home(app: &adw::Application, window: &adw::ApplicationWindow) {
             return;
         }
     }
+    let app = app.clone();
+    prepare_library(window, read_library(), move |window, records| {
+        show_library_records(&app, window, records);
+    });
+}
+
+async fn read_library() -> Result<Vec<Value>> {
+    gio::spawn_blocking(|| installer().and_then(|manager| manager.library_apps()))
+        .await
+        .unwrap_or_else(|_| {
+            Err(PackliftError::Message(
+                tr("Could not load your library").into(),
+            ))
+        })
+}
+
+// Leave the current page in place until the first library frame is ready.
+// Ignore late results if the user opened another page in the meantime.
+fn prepare_library(
+    window: &adw::ApplicationWindow,
+    fetch: impl std::future::Future<Output = Result<Vec<Value>>> + 'static,
+    ready: impl FnOnce(&adw::ApplicationWindow, Result<Vec<Value>>) + 'static,
+) {
+    let from_store = window.widget_name() == "packlift-store";
+    if from_store && window.has_css_class("packlift-opening-library") {
+        return;
+    }
+    if from_store {
+        window.add_css_class("packlift-opening-library");
+    }
+    let previous = window.content().map(|page| page.downgrade());
+    let name = window.widget_name();
+    let owner = window.downgrade();
+    glib::MainContext::default().spawn_local(async move {
+        let records = fetch.await;
+        let Some(window) = owner.upgrade() else {
+            return;
+        };
+        if from_store {
+            window.remove_css_class("packlift-opening-library");
+        }
+        if window.is_visible()
+            && window.widget_name() == name
+            && previous.as_ref().and_then(glib::WeakRef::upgrade) == window.content()
+        {
+            ready(&window, records);
+        }
+    });
+}
+
+fn show_library_records(
+    app: &adw::Application,
+    window: &adw::ApplicationWindow,
+    records: Result<Vec<Value>>,
+) {
     window.set_title(Some("Packlift"));
     window.set_widget_name("packlift-library");
     window.set_resizable(true);
@@ -627,17 +682,14 @@ fn render_home(app: &adw::Application, window: &adw::ApplicationWindow) {
     }
 
     let library = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    let loading = library_status("system-search-symbolic", tr("Loading library…"), "");
-    let spinner = gtk::Spinner::new();
-    spinner.start();
-    library.append(&loading);
-    library.append(&spinner);
+    let snapshot = Rc::new(RefCell::new(records.as_ref().ok().cloned()));
+    populate_library(app, window, &library, records);
     let owner = window.downgrade();
     let application = app.clone();
-    let snapshot = Rc::new(RefCell::new(None::<Vec<Value>>));
+    let first_map = std::cell::Cell::new(true);
     let busy = Rc::new(std::cell::Cell::new(false));
     library.connect_map(move |library| {
-        if busy.replace(true) {
+        if first_map.replace(false) || busy.replace(true) {
             return;
         }
         let busy = busy.clone();
@@ -646,13 +698,7 @@ fn render_home(app: &adw::Application, window: &adw::ApplicationWindow) {
         let owner = owner.clone();
         let target = library.downgrade();
         glib::MainContext::default().spawn_local(async move {
-            let worker =
-                gio::spawn_blocking(|| installer().and_then(|manager| manager.library_apps()));
-            let records = worker.await.unwrap_or_else(|_| {
-                Err(PackliftError::Message(
-                    tr("Could not load your library").into(),
-                ))
-            });
+            let records = read_library().await;
             busy.set(false);
             let (Some(window), Some(library)) = (owner.upgrade(), target.upgrade()) else {
                 return;
@@ -4033,6 +4079,52 @@ mod windows_shortcut_command_tests {
         .is_none());
         assert!(!valid_windows_program_id(""));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn library_navigation_keeps_store_visible_until_records_arrive() {
+    with_gtk_test(|| {
+        let window = adw::ApplicationWindow::builder().build();
+        let store = gtk::Label::new(Some("Store"));
+        window.set_widget_name("packlift-store");
+        window.set_content(Some(&store));
+        window.present();
+        let event_loop = glib::MainLoop::new(None, false);
+        let done = event_loop.clone();
+        let original = store.clone();
+        let app = serde_json::json!({"name":"Editor","method":"native"});
+        prepare_library(
+            &window,
+            std::future::ready(Ok(vec![app])),
+            move |window, records| {
+                assert_eq!(window.content(), Some(original.upcast()));
+                let library = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                populate_library(
+                    &adw::Application::builder().build(),
+                    window,
+                    &library,
+                    records,
+                );
+                window.set_content(Some(&library));
+                done.quit();
+            },
+        );
+        prepare_library(&window, async { panic!("duplicate scan") }, |_, _| {
+            panic!("duplicate navigation")
+        });
+        assert_eq!(window.content(), Some(store.upcast()));
+        let timeout = event_loop.clone();
+        glib::timeout_add_local_once(Duration::from_secs(4), move || timeout.quit());
+        event_loop.run();
+        assert!(window
+            .content()
+            .unwrap()
+            .first_child()
+            .unwrap()
+            .is::<gtk::Paned>());
+        window.close();
+    });
 }
 
 #[cfg(test)]

@@ -417,7 +417,6 @@ Failed|Falhou|||
 Canceled|Cancelado|||
 In the operations queue|Na fila de operações|||
 Updating AppImages|Atualizando AppImages|||
-Loading library…|Carregando biblioteca…|||
 Favorites|Favoritos|||
 Remove from favorites|Remover dos favoritos|||
 Add to favorites|Adicionar aos favoritos|||
