@@ -92,9 +92,11 @@ fn main() -> glib::ExitCode {
                  .packlift-package-review-scroll scrollbar.vertical { opacity: 1; }
                  .packlift-home-hero { padding: 20px; border-radius: 16px; background-color: alpha(@accent_bg_color, 0.12); border: 1px solid alpha(@accent_bg_color, 0.25); }
                  .packlift-home-icon { color: @accent_color; padding: 10px; border-radius: 12px; background-color: alpha(@accent_bg_color, 0.15); }
-                 .packlift-package-hero { padding: 16px; border-radius: 14px; background-image: linear-gradient(125deg, alpha(@accent_bg_color, 0.17), alpha(@accent_bg_color, 0.04)); border: 1px solid alpha(@accent_bg_color, 0.22); }
-                 .packlift-package-icon { padding: 9px; border-radius: 12px; background-color: alpha(@card_bg_color, 0.8); }
-                 .packlift-package-note { padding: 10px 12px; border-radius: 9px; background-color: @card_bg_color; }
+                 .packlift-package-format { padding: 3px 10px; border-radius: 20px; color: @accent_color; background-color: alpha(@accent_bg_color, 0.13); font-weight: bold; }
+                 .packlift-package-note { padding: 12px 14px; border-radius: 12px; background-color: @card_bg_color; }
+                 .packlift-package-warning { background-color: alpha(@warning_bg_color, 0.12); border: 1px solid alpha(@warning_bg_color, 0.4); }
+                 .packlift-package-success { background-color: alpha(@success_bg_color, 0.1); border: 1px solid alpha(@success_bg_color, 0.3); }
+                 .packlift-package-detail { opacity: 0.85; }
                  .packlift-progress-window { background-color: @window_bg_color; border-radius: 12px; }
                  .packlift-progress { padding: 14px 16px; border-radius: 12px; background: @card_bg_color; }
                  .packlift-games-banner { padding: 20px; border-radius: 16px; color: white; background-image: linear-gradient(115deg, #6221aa, #063f78); }
@@ -1994,7 +1996,12 @@ fn populate_package_review(
                 .use_markup(false)
                 .subtitle(&destination)
                 .build();
-            target.add_prefix(&gtk::Image::from_icon_name("drive-harddisk-symbolic"));
+            target.add_prefix(&gtk::Image::from_icon_name(match plan.method.as_str() {
+                "flatpak" => "avatar-default-symbolic",
+                "native" => "computer-symbolic",
+                "toolbox" => "package-x-generic-symbolic",
+                _ => "drive-harddisk-symbolic",
+            }));
             options.append(&target);
 
             let source = adw::ExpanderRow::builder()
@@ -2278,20 +2285,15 @@ fn populate_package_review(
 }
 
 fn package_identity(package: &Package, path: &Path) -> gtk::Box {
-    let hero = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-    hero.add_css_class("packlift-package-hero");
-    let icon = package_image(package, 54);
-    icon.set_valign(gtk::Align::Center);
-    icon.add_css_class("packlift-package-icon");
-    hero.append(&icon);
-
-    let identity = gtk::Box::new(gtk::Orientation::Vertical, 5);
-    identity.set_valign(gtk::Align::Center);
-    identity.set_hexpand(true);
-    let title = home_label(&package.name, "title-2");
-    title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    identity.append(&title);
-
+    let hero = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    hero.set_margin_bottom(4);
+    hero.append(&package_image(package, 72));
+    let title = home_label(&package.name, "title-1");
+    title.set_xalign(0.5);
+    title.set_justify(gtk::Justification::Center);
+    hero.append(&title);
+    let identity = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    identity.set_halign(gtk::Align::Center);
     // ZIP and TAR share the archive installer but have distinct display names.
     let format = if package.kind == "tar"
         && path
@@ -2300,20 +2302,29 @@ fn package_identity(package: &Package, path: &Path) -> gtk::Box {
     {
         "ZIP".to_owned()
     } else {
-        package.kind.to_uppercase()
+        match package.kind.as_str() {
+            "flatpak" | "flatpakref" => "Flatpak".into(),
+            "appimage" => "AppImage".into(),
+            _ => package.kind.to_uppercase(),
+        }
     };
-    let mut metadata = vec![format];
+    let badge = home_label(&format, "packlift-package-format");
+    badge.set_valign(gtk::Align::Center);
+    identity.append(&badge);
+    let mut metadata = Vec::new();
+    if !package.version.is_empty() {
+        metadata.push(tr("Version {version}").replace("{version}", &package.version));
+    }
     if !package.architecture.is_empty() {
         metadata.push(package.architecture.clone());
     }
     if let Ok(file) = std::fs::metadata(path) {
         metadata.push(human_size(file.len()));
     }
-    identity.append(&home_label(&metadata.join(" · "), "dim-label"));
-    if !package.version.is_empty() {
+    if !metadata.is_empty() {
         identity.append(&home_label(
-            &tr("Version {version}").replace("{version}", &package.version),
-            "dim-label",
+            &metadata.join(" · "),
+            "packlift-package-detail",
         ));
     }
     hero.append(&identity);
@@ -2323,6 +2334,11 @@ fn package_identity(package: &Package, path: &Path) -> gtk::Box {
 fn package_note(icon_name: &str, title: &str, detail: &str, style: &str) -> gtk::Box {
     let note = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     note.add_css_class("packlift-package-note");
+    match style {
+        "warning" => note.add_css_class("packlift-package-warning"),
+        "success" => note.add_css_class("packlift-package-success"),
+        _ => {}
+    }
     let icon = gtk::Image::from_icon_name(icon_name);
     icon.set_pixel_size(18);
     icon.set_valign(gtk::Align::Start);
@@ -2331,7 +2347,7 @@ fn package_note(icon_name: &str, title: &str, detail: &str, style: &str) -> gtk:
     let labels = gtk::Box::new(gtk::Orientation::Vertical, 3);
     labels.set_hexpand(true);
     labels.append(&home_label(title, "heading"));
-    let detail = home_label(detail, "dim-label");
+    let detail = home_label(detail, "packlift-package-detail");
     detail.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     labels.append(&detail);
     note.append(&labels);
@@ -3877,6 +3893,60 @@ mod package_review_tests {
             "GTK must keep the review body inside the original scrolled window"
         );
         assert!(fixture.body.first_child().is_some());
+    }
+
+    #[test]
+    fn review_centers_identity_and_distinguishes_signature_states() {
+        with_gtk_test(|| {
+            for (kind, format, style, class) in [
+                ("flatpak", "Flatpak", "warning", "packlift-package-warning"),
+                (
+                    "appimage",
+                    "AppImage",
+                    "success",
+                    "packlift-package-success",
+                ),
+            ] {
+                let package = Package {
+                    kind: kind.into(),
+                    name: "LongApplicationName".repeat(6),
+                    architecture: "x86_64".into(),
+                    version: "1.2".into(),
+                    ..Default::default()
+                };
+                let hero = package_identity(&package, Path::new("example"));
+                assert_eq!(hero.orientation(), gtk::Orientation::Vertical);
+                let title = hero
+                    .first_child()
+                    .unwrap()
+                    .next_sibling()
+                    .and_downcast::<gtk::Label>()
+                    .unwrap();
+                assert_eq!(title.xalign(), 0.5);
+                assert!(title.wraps());
+                let row = hero.last_child().unwrap();
+                assert_eq!(
+                    row.first_child()
+                        .and_downcast::<gtk::Label>()
+                        .unwrap()
+                        .label(),
+                    format
+                );
+                let details = row
+                    .last_child()
+                    .and_downcast::<gtk::Label>()
+                    .unwrap()
+                    .label();
+                assert!(details.contains("1.2") && details.contains("x86_64"));
+                for width in [360, 608] {
+                    assert!(hero.measure(gtk::Orientation::Horizontal, -1).0 <= width);
+                    assert!(hero.measure(gtk::Orientation::Vertical, width).0 > 72);
+                }
+                let note =
+                    package_note("dialog-information-symbolic", "Signature", "Details", style);
+                assert!(note.has_css_class(class));
+            }
+        });
     }
 
     #[test]
