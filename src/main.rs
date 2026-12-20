@@ -57,6 +57,12 @@ fn show_host_access_dialog(parent: &adw::ApplicationWindow) {
     show_editor(parent, tr("Allow access to your system"), &content, &copy);
 }
 
+// Banner headings are white. Cards have their own surface in both themes.
+const CARD_TEXT_CSS: &str = "
+    button.packlift-store-card { color: @card_fg_color; }
+    button.packlift-store-card .dim-label { opacity: 0.8; }
+";
+
 fn main() -> glib::ExitCode {
     let background_updates = std::env::args().any(|argument| argument == "--background-updates");
     let app = adw::Application::builder()
@@ -156,6 +162,7 @@ fn main() -> glib::ExitCode {
                  .packlift-store-tint .dim-label { opacity: 0.87; }
                  button.packlift-store-card:hover { background: mix(@card_bg_color, @window_fg_color, 0.07); border-color: alpha(@window_fg_color, 0.28); }
                  button.packlift-store-card:focus-visible { border-color: @accent_color; }",
+                CARD_TEXT_CSS,
                 &store_ui::app_color_styles(),
             ].concat());
             gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -335,6 +342,9 @@ fn refresh_appearance() {
     }
     glib::MainContext::default().spawn_local(async move {
         let preference = gio::spawn_blocking(|| -> Result<String> {
+            if !host_access_available() {
+                return Err(PackliftError::HostAccessRequired);
+            }
             let runner = packlift::system::Runner::new(None, Arc::new(|_| {}))?;
             runner.capture(
                 &[
@@ -4097,6 +4107,36 @@ mod package_review_tests {
         assert_review_body_remains_in_original_scroll(&fixture);
         assert!(fixture.body.first_child().unwrap().is::<gtk::Label>());
         fixture.window.close();
+    }
+
+    #[test]
+    fn showcase_text_uses_card_foreground_inside_white_banner() {
+        with_gtk_test(|| {
+            let display = gtk::gdk::Display::default().unwrap();
+            for (foreground, expected) in [("black", 0.0), ("white", 1.0)] {
+                let css = gtk::CssProvider::new();
+                css.load_from_data(&format!("@define-color card_fg_color {foreground}; .packlift-games-banner, .packlift-mobile-banner {{ color:white; }} {CARD_TEXT_CSS}"));
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &css,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
+                for section in ["packlift-games-banner", "packlift-mobile-banner"] {
+                    let banner = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                    banner.add_css_class(section);
+                    let card = gtk::Button::new();
+                    card.add_css_class("packlift-store-card");
+                    card.add_css_class("packlift-showcase-card");
+                    banner.append(&card);
+                    for class in ["heading", "dim-label"] {
+                        let label = home_label("Heroic", class);
+                        card.set_child(Some(&label));
+                        assert_eq!(label.style_context().color().red(), expected);
+                    }
+                }
+                gtk::style_context_remove_provider_for_display(&display, &css);
+            }
+        });
     }
 
     #[test]
