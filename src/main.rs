@@ -220,6 +220,7 @@ fn main() -> glib::ExitCode {
         if background_updates {
             updates_ui::run_background(app);
         } else {
+            refresh_appearance();
             build_home(app);
         }
     });
@@ -251,6 +252,7 @@ fn main() -> glib::ExitCode {
         0
     });
     app.connect_open(|app, files, _hint| {
+        refresh_appearance();
         for file in files {
             if let Some(path) = file.path() {
                 open_package(app, &path);
@@ -309,6 +311,58 @@ fn installer_with_output(logger: LogHandler) -> Result<Installer> {
     Installer::open(logger, None, None)
 }
 
+// A file-manager launch may reuse a long-running background instance.
+// Recheck GNOME when the desktop portal did not already select dark mode.
+fn desktop_scheme(value: &str) -> adw::ColorScheme {
+    if value.trim().trim_matches('\'') == "prefer-dark" {
+        adw::ColorScheme::PreferDark
+    } else {
+        adw::ColorScheme::Default
+    }
+}
+
+fn refresh_appearance() {
+    let style = adw::StyleManager::default();
+    if style.is_dark() && style.color_scheme() == adw::ColorScheme::Default {
+        return;
+    }
+    if !std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .split(':')
+        .any(|name| name.eq_ignore_ascii_case("gnome"))
+    {
+        return;
+    }
+    glib::MainContext::default().spawn_local(async move {
+        let preference = gio::spawn_blocking(|| -> Result<String> {
+            let runner = packlift::system::Runner::new(None, Arc::new(|_| {}))?;
+            runner.capture(
+                &[
+                    "gsettings".into(),
+                    "get".into(),
+                    "org.gnome.desktop.interface".into(),
+                    "color-scheme".into(),
+                ],
+                false,
+            )
+        })
+        .await;
+        if let Ok(Ok(value)) = preference {
+            style.set_color_scheme(desktop_scheme(&value));
+        }
+    });
+}
+
+fn configure_main_window(window: &adw::ApplicationWindow) {
+    // Only set the initial size on creation or when leaving the installer.
+    // Keep user resizing intact when switching between store and library.
+    if window.width_request() < 820 {
+        window.set_resizable(true);
+        window.set_size_request(820, 520);
+        window.set_default_size(1120, 760);
+    }
+}
+
 fn build_home(app: &adw::Application) {
     if let Some(window) = app.active_window() {
         window.present();
@@ -316,7 +370,7 @@ fn build_home(app: &adw::Application) {
     }
     let window = adw::ApplicationWindow::new(app);
     window.set_title(Some("Packlift"));
-    window.set_default_size(1120, 760);
+    configure_main_window(&window);
     attach_package_drop_target(app, &window);
     present_startup(&window, host_access_available, {
         let app = app.clone();
@@ -553,7 +607,7 @@ fn show_library_records(
 ) {
     window.set_title(Some("Packlift"));
     window.set_widget_name("packlift-library");
-    window.set_resizable(true);
+    configure_main_window(window);
     let host_access = host_access_available();
     let toolbar = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
@@ -633,7 +687,7 @@ fn show_library_records(
     content.set_margin_start(0);
     content.set_margin_end(0);
 
-    let open = text_button(tr("Choose package…"));
+    let open = gtk::Button::with_label(tr("Choose package…"));
     open.add_css_class("suggested-action");
     let parent = window.downgrade();
     let application = app.clone();
@@ -1293,7 +1347,7 @@ fn library_actions(
             tr("This removes the installed program and its shortcuts.").into(),
         ),
     };
-    let uninstall = text_button(remove);
+    let uninstall = gtk::Button::with_label(remove);
     uninstall.add_css_class("destructive-action");
     uninstall.set_valign(gtk::Align::Center);
     let name = name.to_owned();
@@ -2769,9 +2823,6 @@ fn notify_flatpak_installed(app: &adw::Application, record: &Value) {
 fn show_success(app: &adw::Application, window: &adw::ApplicationWindow, record: &Value) {
     let app = app.clone();
     let package_review = window.widget_name() == "packlift-package-review";
-    if package_review {
-        window.set_default_size(600, 400);
-    }
     let already_installed = record["flatpak_already_installed"] == true;
     let self_install = record["flatpak_app_id"] == APP_ID;
     let record_is_flatpak = record["method"] == "flatpak";
@@ -4049,6 +4100,33 @@ mod package_review_tests {
     }
 
     #[test]
+    fn gnome_appearance_only_prefers_dark_on_explicit_request() {
+        assert_eq!(
+            desktop_scheme("'prefer-dark'\n"),
+            adw::ColorScheme::PreferDark
+        );
+        for value in ["default", "'prefer-light'", ""] {
+            assert_eq!(desktop_scheme(value), adw::ColorScheme::Default);
+        }
+    }
+
+    #[test]
+    fn library_leaves_compact_installer_size_and_preserves_user_resize() {
+        with_gtk_test(|| {
+            let fixture = fixture();
+            let window = &fixture.window;
+            configure_main_window(window);
+            assert!(window.is_resizable());
+            assert_eq!(window.default_size(), (1120, 760));
+            assert_eq!(window.width_request(), 820);
+            window.set_default_size(940, 660);
+            configure_main_window(window);
+            assert_eq!(window.default_size(), (940, 660));
+            window.close();
+        });
+    }
+
+    #[test]
     fn package_install_success_uses_a_compact_window() {
         with_gtk_test(|| {
             let fixture = fixture();
@@ -4058,7 +4136,7 @@ mod package_review_tests {
                 &serde_json::json!({"name": "Example program", "method": "native"}),
             );
 
-            assert_eq!(fixture.window.default_size(), (600, 400));
+            assert_eq!(fixture.window.default_size(), (640, 480));
             assert!(!fixture.window.is_resizable());
             fixture.window.close();
         });
